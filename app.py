@@ -59,7 +59,6 @@ def get_db() -> DatabaseManager:
 
 db = get_db()
 
-# Custom modern CSS styling
 st.markdown(
     """
     <style>
@@ -146,7 +145,6 @@ st.markdown(
 
 today_ist = datetime.now(IST).date()
 
-# Top header + date selector
 hdr_col, date_col = st.columns([3.6, 1.1])
 with date_col:
     selected_date: date = st.date_input(
@@ -178,7 +176,6 @@ with hdr_col:
         unsafe_allow_html=True,
     )
 
-# Live status pills & progress bar
 pills_html = []
 for rm in active_roster:
     entry = updates_today.get(rm)
@@ -221,9 +218,7 @@ tab_submit, tab_board, tab_admin = st.tabs(
     ]
 )
 
-# ---------------------------------------------------------------------------
 # TAB 1: SUBMIT DAILY UPDATE
-# ---------------------------------------------------------------------------
 with tab_submit:
     if not active_roster:
         st.warning("No active RMs in the roster. Enable team members in the Manager Controls tab.")
@@ -245,7 +240,6 @@ with tab_submit:
         existing_entry = updates_today.get(selected_rm)
         state_prefix = f"{selected_date.isoformat()}_{selected_rm}"
 
-        # Initialize editable session keys when switching RM or date
         if st.session_state.get("_loaded_key") != state_prefix:
             st.session_state["_loaded_key"] = state_prefix
             st.session_state["f_leave"] = bool(existing_entry["is_leave"]) if existing_entry else False
@@ -362,9 +356,7 @@ with tab_submit:
                     st.toast(f"✅ Saved update for {selected_rm} ({done_cnt}/{total_cnt} completed).")
                 st.rerun()
 
-# ---------------------------------------------------------------------------
 # TAB 2: TEAM BOARD & CEO SNAPSHOT
-# ---------------------------------------------------------------------------
 with tab_board:
     st.subheader(f"📊 Consolidated Team Matrix — {selected_date.strftime('%d %b %Y')}")
 
@@ -400,9 +392,7 @@ with tab_board:
     with st.expander("🖼️ Preview Generated CEO Snapshot Image (WhatsApp / Email Ready)", expanded=False):
         st.image(png_bytes, use_container_width=True)
 
-# ---------------------------------------------------------------------------
 # TAB 3: MANAGER CONTROLS & ROSTER
-# ---------------------------------------------------------------------------
 with tab_admin:
     st.subheader("⚙️ Associate Manager Controls")
     expected_pin = get_secret("MANAGER_PIN", "1234")
