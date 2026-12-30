@@ -344,10 +344,6 @@ def dispatch_notifications(
     updates_by_rm: dict[str, dict],
     triggered_by: str,
 ) -> tuple[bool, str]:
-    """
-    Sends the automated report via Gmail/SMTP (with CEO Snapshot PNG & Excel attached)
-    and/or Google Chat Space Webhook based on configured secrets.
-    """
     channels_sent = []
     errors = []
 
