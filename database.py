@@ -216,10 +216,6 @@ class DatabaseManager:
         contributions: str,
         next_plan: str,
     ) -> tuple[bool, int, int]:
-        """
-        Atomically upserts the RM's update and checks if EVERY active RM has now submitted.
-        Claims an exclusive PENDING lock in dispatch_log so concurrent submissions never double-send.
-        """
         p = self.ph
         d_str = target_date.isoformat()
         now_str = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
