@@ -1,11 +1,8 @@
 """
-Snapshot Generator (PNG + Excel) and Google Chat Visual Snapshot / Email Dispatcher (V3).
-- Supports "Google Chat Snapshot Only" mode (eliminating inbox clutter) as well as Email or Both.
-- Uploads the generated PNG snapshot via ImgBB API (if IMGBB_API_KEY is set) to embed the actual
-  visual PNG table inline inside a Google Chat `cardsV2` Image card, with graceful rich-card fallback.
-- Enforces strict recipient isolation:
-    * RM Board -> Associate Manager's GChat Space / Email ONLY.
-    * Educator Board -> Respective RM's GChat Space / Email ONLY (excluded from Associate Manager & other RMs).
+Snapshot Generator (PNG + Excel) and Google Chat Visual Snapshot / Email Dispatcher (V4).
+- Supports Revision Badges (`[Updated #2]`) when an Educator or RM edits their update later on the same day.
+- Supports "Google Chat Snapshot Only" mode as well as Email or Both.
+- Strictly isolates RM snapshots (to Associate Manager) from Educator snapshots (ONLY to respective RM).
 """
 
 from __future__ import annotations
@@ -91,9 +88,12 @@ def generate_snapshot_png(
     team_names: list[str],
     updates_by_member: dict[str, dict],
     team_meta: dict | None = None,
+    revision_number: int = 1,
+    triggered_by: str = "",
 ) -> bytes:
-    """Renders a crisp, executive-ready PNG snapshot image."""
+    """Renders a crisp PNG table snapshot, including an `[Updated #N]` tag on same-day revisions."""
     title_prefix, role_noun, _ = _team_labels(team_meta)
+    rev_tag = f"  [Updated #{revision_number}]" if revision_number > 1 else ""
 
     font_title = _load_font(24, bold=True)
     font_sub = _load_font(14, bold=False)
@@ -110,7 +110,7 @@ def generate_snapshot_png(
     header_row_h = 48
 
     cols = team_names if team_names else ["Team"]
-    table_w = max(720, cat_col_w + col_w * len(cols))
+    table_w = max(760, cat_col_w + col_w * len(cols))
 
     wrapped_grid: dict[tuple[str, str], list[str]] = {}
     row_heights: list[int] = []
@@ -151,15 +151,16 @@ def generate_snapshot_png(
     )
     draw.text(
         (margin + 20, margin + 14),
-        f"{title_prefix} — {report_date.strftime('%d %b %Y (%A)')}",
+        f"{title_prefix} — {report_date.strftime('%d %b %Y (%A)')}{rev_tag}",
         fill="#FFFFFF",
         font=font_title,
     )
     done_cnt = sum(1 for m in team_names if m in updates_by_member)
     ts_str = datetime.now(IST).strftime("%I:%M %p IST")
+    by_note = f"  |  Updated by: {triggered_by}" if (revision_number > 1 and triggered_by) else ""
     draw.text(
         (margin + 20, margin + 46),
-        f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}",
+        f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}{by_note}",
         fill="#CBD5E1",
         font=font_sub,
     )
@@ -369,7 +370,6 @@ def upload_png_for_gchat(
     imgbb_api_key: str,
     expiration_seconds: int = 2592000,
 ) -> tuple[str | None, str | None]:
-    """Uploads the PNG snapshot to ImgBB CDN to get an HTTPS imageUrl for Google Chat cardsV2."""
     key = (imgbb_api_key or "").strip()
     if not key:
         return None, None
@@ -410,11 +410,20 @@ def build_gchat_card_payload(
     triggered_by: str,
     snapshot_image_url: str | None,
     portal_link: str | None,
+    revision_number: int = 1,
 ) -> dict:
-    """Builds a Google Chat `cardsV2` message embedding the inline PNG snapshot image."""
     date_label = report_date.strftime("%d %b %Y (%A)")
     done_cnt = sum(1 for m in team_names if m in updates_by_member)
-    subtitle = f"{done_cnt}/{len(team_names)} {role_noun} Completed • Final entry by {triggered_by}"
+    is_update = revision_number > 1
+
+    action_phrase = (
+        f"Updated Snapshot #{revision_number} (edited by {triggered_by})"
+        if is_update
+        else f"Final entry by {triggered_by}"
+    )
+    subtitle = f"{done_cnt}/{len(team_names)} {role_noun} Completed • {action_phrase}"
+    badge_icon = "🔄" if is_update else "✅"
+    rev_suffix = f" [Updated #{revision_number}]" if is_update else ""
 
     widgets: list[dict] = []
 
@@ -423,7 +432,7 @@ def build_gchat_card_payload(
             {
                 "image": {
                     "imageUrl": snapshot_image_url,
-                    "altText": f"{title_prefix} — {date_label}",
+                    "altText": f"{title_prefix} — {date_label}{rev_suffix}",
                     "onClick": {"openLink": {"url": snapshot_image_url}},
                 }
             }
@@ -437,8 +446,14 @@ def build_gchat_card_payload(
             elif entry.get("is_leave"):
                 summary_lines.append(f"🏖️ <b>{html.escape(m)}</b>: <i>On Leave</i>")
             else:
-                top_items = split_bullets(entry.get("priorities", ""))[:3]
-                joined = "; ".join(html.escape(x) for x in top_items) if top_items else "Submitted"
+                # Pull first non-empty section items so summary works even if Priorities box wasn't used
+                items = (
+                    split_bullets(entry.get("priorities", ""))
+                    or split_bullets(entry.get("sessions", ""))
+                    or split_bullets(entry.get("contributions", ""))
+                    or split_bullets(entry.get("next_plan", ""))
+                )[:3]
+                joined = "; ".join(html.escape(x) for x in items) if items else "Submitted"
                 summary_lines.append(f"✅ <b>{html.escape(m)}</b>: {joined}")
         widgets.append(
             {
@@ -459,7 +474,7 @@ def build_gchat_card_payload(
     if portal_link:
         buttons.append(
             {
-                "text": "📋 Open Update Portal",
+                "text": "📋 Open Daily Update Portal",
                 "onClick": {"openLink": {"url": portal_link}},
             }
         )
@@ -473,13 +488,13 @@ def build_gchat_card_payload(
     )
 
     return {
-        "text": f"✅ *{title_prefix} — {date_label}* ({done_cnt}/{len(team_names)} {role_noun} completed)",
+        "text": f"{badge_icon} *{title_prefix} — {date_label}{rev_suffix}* ({action_phrase})",
         "cardsV2": [
             {
-                "cardId": f"snapshot-{report_date.isoformat()}",
+                "cardId": f"snapshot-{report_date.isoformat()}-rev{revision_number}",
                 "card": {
                     "header": {
-                        "title": f"{title_prefix} — {report_date.strftime('%d %b %Y')}",
+                        "title": f"{title_prefix} — {report_date.strftime('%d %b %Y')}{rev_suffix}",
                         "subtitle": subtitle,
                     },
                     "sections": [
@@ -521,6 +536,7 @@ def dispatch_notifications(
     team_names: list[str],
     updates_by_member: dict[str, dict],
     triggered_by: str,
+    revision_number: int = 1,
 ) -> tuple[bool, str]:
     title_prefix, role_noun, file_prefix = _team_labels(team_meta)
     to_email, cc_emails, webhook_url = resolve_isolated_recipients(config, team_meta)
@@ -529,18 +545,25 @@ def dispatch_notifications(
         owner = "Associate Manager" if team_meta.get("team_type") == "RM" else f"RM {team_meta.get('owner_rm', '')}"
         return (
             False,
-            f"No Google Chat Webhook (or email) configured for {owner} yet. Paste a Google Chat Webhook URL in Team Controls.",
+            f"No Google Chat Webhook (or email) configured for {owner} yet. Configure it in Controls.",
         )
 
     channels_sent = []
     errors = []
 
-    png_bytes = generate_snapshot_png(report_date, team_names, updates_by_member, team_meta)
+    png_bytes = generate_snapshot_png(
+        report_date=report_date,
+        team_names=team_names,
+        updates_by_member=updates_by_member,
+        team_meta=team_meta,
+        revision_number=revision_number,
+        triggered_by=triggered_by,
+    )
     date_str = report_date.isoformat()
     date_label = report_date.strftime("%d %b %Y (%A)")
-    app_url = (config.get("APP_URL") or "").strip().rstrip("/")
-    team_id = team_meta.get("team_id", "rm_team")
-    portal_link = f"{app_url}/?team={team_id}" if app_url else None
+    portal_link = (config.get("APP_URL") or "").strip().rstrip("/") or None
+    rev_suffix = f" [Updated #{revision_number}]" if revision_number > 1 else ""
+    rev_file_tag = f"_rev{revision_number}" if revision_number > 1 else ""
 
     # 1. Google Chat Snapshot Card Delivery
     if webhook_url:
@@ -552,7 +575,7 @@ def dispatch_notifications(
 
         snap_url, upload_err = upload_png_for_gchat(
             png_bytes=png_bytes,
-            filename_stem=f"{file_prefix}_{date_str}",
+            filename_stem=f"{file_prefix}_{date_str}{rev_file_tag}",
             imgbb_api_key=imgbb_key,
             expiration_seconds=exp_sec,
         )
@@ -568,6 +591,7 @@ def dispatch_notifications(
             triggered_by=triggered_by,
             snapshot_image_url=snap_url,
             portal_link=portal_link,
+            revision_number=revision_number,
         )
 
         try:
@@ -587,7 +611,7 @@ def dispatch_notifications(
         except Exception as exc:
             errors.append(f"Google Chat webhook error: {exc}")
 
-    # 2. Optional Email Delivery (Skipped when MANAGER_EMAIL / RM Email is blank or GCHAT_ONLY="true")
+    # 2. Optional Email Delivery
     smtp_user = (config.get("SMTP_USER") or "").strip()
     smtp_pass = (config.get("SMTP_PASSWORD") or "").strip()
     smtp_host = (config.get("SMTP_HOST") or "smtp.gmail.com").strip()
@@ -599,7 +623,7 @@ def dispatch_notifications(
                 xlsx_bytes = generate_excel_bytes(report_date, team_names, updates_by_member)
                 msg = EmailMessage()
                 msg["Subject"] = (
-                    f"{title_prefix} — {report_date.strftime('%d %b %Y')} "
+                    f"{title_prefix} — {report_date.strftime('%d %b %Y')}{rev_suffix} "
                     f"(All {len(team_names)} {role_noun} Completed)"
                 )
                 msg["From"] = smtp_user
@@ -607,18 +631,16 @@ def dispatch_notifications(
                 if cc_emails:
                     msg["Cc"] = cc_emails
 
-                msg.set_content(
-                    f"All active {role_noun} ({', '.join(team_names)}) have completed their daily updates for {date_str}.\n"
-                    f"Final update submitted by: {triggered_by}.\n\n"
-                    f"The high-resolution PNG snapshot and Excel sheet are attached."
+                lead_line = (
+                    f"Updated snapshot #{revision_number}: {triggered_by} updated their entry for {date_str}."
+                    if revision_number > 1
+                    else f"All active {role_noun} have completed their daily updates for {date_str} (final entry by {triggered_by})."
                 )
+                msg.set_content(f"{lead_line}\n\nThe PNG snapshot and Excel sheet are attached.")
                 email_html = f"""
                 <div style="font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;max-width:1250px;">
-                  <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}</h2>
-                  <p style="margin-top:0;color:#475569;font-size:14px;">
-                    All <strong>{len(team_names)}</strong> active {html.escape(role_noun)} have submitted their daily updates
-                    (final entry by <strong>{html.escape(triggered_by)}</strong>).
-                  </p>
+                  <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}{html.escape(rev_suffix)}</h2>
+                  <p style="margin-top:0;color:#475569;font-size:14px;">{html.escape(lead_line)}</p>
                   {build_matrix_html(team_names, updates_by_member)}
                 </div>
                 """
@@ -627,13 +649,13 @@ def dispatch_notifications(
                     png_bytes,
                     maintype="image",
                     subtype="png",
-                    filename=f"{file_prefix}_{date_str}.png",
+                    filename=f"{file_prefix}_{date_str}{rev_file_tag}.png",
                 )
                 msg.add_attachment(
                     xlsx_bytes,
                     maintype="application",
                     subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    filename=f"{file_prefix}_{date_str}.xlsx",
+                    filename=f"{file_prefix}_{date_str}{rev_file_tag}.xlsx",
                 )
 
                 if smtp_port == 465:
