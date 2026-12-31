@@ -1,18 +1,21 @@
 """
-CognoSpace Daily Update Portal (V5 — Interactive Brand UI, Theme/Device Adaptive & Self-Healing Cache)
+CognoSpace Daily Update Portal (V5.1 — High-Contrast Brand Plaque, Clean Hero & Today-Locked Educator View)
 Key Highlights:
-  1. Cache Self-Healing: Prevents Streamlit Cloud hot-reload `AttributeError` mismatches.
-  2. Interactive JS Canvas Hero + CognoSpace Logo: Mouse/touch-reactive orbital constellation & live IST clock,
-     auto-detecting Streamlit Light/Dark theme changes in real time (supports custom logo.png or LOGO_URL).
-  3. Theme & Device Adaptation: Uses Streamlit CSS variables, translucent adaptive surfaces, and mobile/tablet
-     media queries so cards, pills, forms, and tables render cleanly in Dark/Light mode across screen sizes.
-  4. Single Main Link + Role-Scoped Views + Normal `e.g.` Text Boxes + Same-Day Edit Re-Trigger (`#2`, `#3`...).
+  1. Permanent Logo Contrast Fix: Auto-trims transparent padding on `cognospace_logo.png` / `logo.png` and
+     mounts the logo inside a crisp `#FFFFFF` rounded brand plaque so dark charcoal ("Space®" /
+     "Experiential Learning") and orange ("Cogno") stay sharp in both Dark Mode and Light Mode.
+  2. Clean Interactive Hero: Removes the bottom-right interaction hint caption while keeping
+     the smooth interactive orbital canvas and live IST clock.
+  3. Date Integrity: Blocks future dates across all roles, and locks Educators to Today's IST date only
+     (while RMs and Associate Manager retain past-date calendar lookup).
+  4. Cache Self-Healing + Single Main Link + Role-Scoped Views + Same-Day Edit Re-Trigger (`#2`, `#3`...).
 """
 
 from __future__ import annotations
 
 import base64
 import importlib
+import io
 import json
 import os
 from datetime import date, datetime
@@ -20,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 import streamlit.components.v1 as components
+from PIL import Image
 
 import database as db_module
 from database import RM_TEAM_ID, SCHEMA_VERSION, DatabaseManager, make_edu_team_id
@@ -98,19 +102,13 @@ def resolve_logo_src() -> str:
     Returns an HTTPS URL or base64 data URI if a custom CognoSpace logo is provided via:
       1. `LOGO_URL` in Streamlit Secrets, OR
       2. `cognospace_logo.png` / `logo.png` / `assets/logo.png` in the repository.
-    Returns empty string to use the built-in animated CognoSpace orbital SVG mark.
+    For raster images, automatically trims transparent outer padding so the logo fills
+    its crisp white brand plaque cleanly.
     """
     secret_logo = get_secret("LOGO_URL", "").strip()
     if secret_logo.startswith(("http://", "https://", "data:image/")):
         return secret_logo
 
-    ext_mime = {
-        ".png": "image/png",
-        ".svg": "image/svg+xml",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    }
     candidates = list(LOGO_CANDIDATES) + [
         "cognospace_logo.svg",
         "logo.svg",
@@ -120,10 +118,19 @@ def resolve_logo_src() -> str:
         if os.path.isfile(path):
             try:
                 ext = os.path.splitext(path)[1].lower()
-                mime = ext_mime.get(ext, "image/png")
-                with open(path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode("ascii")
-                return f"data:{mime};base64,{b64}"
+                if ext == ".svg":
+                    with open(path, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode("ascii")
+                    return f"data:image/svg+xml;base64,{b64}"
+
+                img = Image.open(path).convert("RGBA")
+                bbox = img.getchannel("A").getbbox()
+                if bbox:
+                    img = img.crop(bbox)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG", optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                return f"data:image/png;base64,{b64}"
             except Exception:
                 continue
     return ""
@@ -197,7 +204,7 @@ st.markdown(
         justify-content: space-between;
         flex-wrap: wrap;
         gap: 12px;
-        padding: 1rem 1.3rem;
+        padding: 0.95rem 1.3rem;
         border-radius: 16px;
         background: var(--secondary-background-color);
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -227,18 +234,52 @@ st.markdown(
         flex-shrink: 0;
         box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
       }
+      .cs-ws-logo-pill {
+        background: #ffffff;
+        padding: 5px 12px;
+        border-radius: 10px;
+        border: 1px solid #e2e8f0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+        flex-shrink: 0;
+      }
+      .cs-ws-logo-pill img {
+        max-height: 30px;
+        max-width: 145px;
+        object-fit: contain;
+        display: block;
+      }
       .cs-ws-title {
-        font-size: 1.22rem;
+        font-size: 1.2rem;
         font-weight: 700;
         margin: 0;
         color: var(--text-color);
         line-height: 1.25;
       }
       .cs-ws-sub {
-        font-size: 0.86rem;
+        font-size: 0.85rem;
         margin: 2px 0 0 0;
         color: var(--text-color);
         opacity: 0.76;
+      }
+
+      /* Read-only Today badge for Educators (locked to Today IST) */
+      .cs-today-lock {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 2.75rem;
+        padding: 0.45rem 0.9rem;
+        border-radius: 11px;
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        color: var(--text-color);
+        font-size: 0.86rem;
+        font-weight: 600;
+        text-align: center;
       }
 
       /* Theme-adaptive live completion pills */
@@ -310,7 +351,7 @@ st.markdown(
           padding: 0.85rem 1rem;
         }
         .cs-ws-title {
-          font-size: 1.06rem;
+          font-size: 1.05rem;
         }
         .cs-ws-sub {
           font-size: 0.8rem;
@@ -327,16 +368,16 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# INTERACTIVE JAVASCRIPT HERO BANNER + COGNOSPACE LOGO (THEME & DEVICE ADAPTIVE)
+# INTERACTIVE JAVASCRIPT HERO BANNER + HIGH-CONTRAST COGNOSPACE BRAND PLAQUE
 # ---------------------------------------------------------------------------
-def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -> None:
+def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, logo_src: str) -> None:
     """
     Renders an interactive HTML5 Canvas STEM/Orbital Constellation hero with CognoSpace branding.
-    - Move cursor or touch/drag on mobile to interact with orbital robotics/school nodes.
-    - Tap/click anywhere on the banner to emit a telemetry pulse ripple.
+    - Mounts the CognoSpace logo inside a pure `#FFFFFF` rounded plaque so dark-charcoal
+      ("Space®" / "Experiential Learning") and orange ("Cogno") stay crisp in Dark & Light mode.
     - Automatically syncs with Streamlit's Dark or Light theme in real time.
     """
-    logo_src_json = json.dumps(resolve_logo_src())
+    logo_src_json = json.dumps(logo_src)
     today_json = json.dumps(today_label)
 
     hero_html = f"""
@@ -360,7 +401,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           border-radius: 18px;
           overflow: hidden;
           transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
-          cursor: crosshair;
           user-select: none;
         }}
         .hero-root.dark {{
@@ -390,7 +430,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           position: relative;
           z-index: 2;
           height: 100%;
-          padding: 20px 26px;
+          padding: 18px 26px;
           display: flex;
           flex-direction: column;
           justify-content: space-between;
@@ -408,15 +448,38 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           align-items: center;
           gap: 12px;
         }}
+        /* Pure-white brand plaque provides full contrast for dark-grey + orange logo */
+        .logo-plaque {{
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          background: #ffffff;
+          padding: 7px 15px;
+          border-radius: 12px;
+          border: 1px solid rgba(226, 232, 240, 0.95);
+          box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+        }}
         .custom-logo {{
-          max-height: 44px;
+          max-height: 38px;
           max-width: 185px;
+          width: auto;
+          height: auto;
           object-fit: contain;
-          filter: drop-shadow(0 2px 8px rgba(0,0,0,0.18));
+          display: block;
+        }}
+        .fallback-wordmark {{
+          display: inline-flex;
+          align-items: center;
+          gap: 9px;
+          background: #ffffff;
+          padding: 6px 14px;
+          border-radius: 12px;
+          border: 1px solid rgba(226, 232, 240, 0.95);
+          box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
         }}
         .orbit-svg {{
-          width: 44px;
-          height: 44px;
+          width: 32px;
+          height: 32px;
           flex-shrink: 0;
         }}
         .orbit-ring {{
@@ -427,27 +490,25 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           from {{ transform: rotate(0deg); }}
           to {{ transform: rotate(360deg); }}
         }}
-        .brand-name {{
-          font-size: 1.18rem;
+        .wm-cogno {{
+          font-size: 1.08rem;
           font-weight: 800;
-          letter-spacing: 0.07em;
-          text-transform: uppercase;
-          background: linear-gradient(90deg, #38bdf8, #3b82f6, #06b6d4);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
+          color: #f58220;
+          letter-spacing: 0.01em;
         }}
-        .light .brand-name {{
-          background: linear-gradient(90deg, #1d4ed8, #2563eb, #0891b2);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
+        .wm-space {{
+          font-size: 1.08rem;
+          font-weight: 800;
+          color: #374151;
+          letter-spacing: 0.01em;
         }}
-        .brand-tag {{
-          font-size: 0.72rem;
-          font-weight: 600;
-          letter-spacing: 0.05em;
-          opacity: 0.72;
+        .wm-sub {{
           display: block;
-          margin-top: 1px;
+          font-size: 0.63rem;
+          font-weight: 600;
+          color: #4b5563;
+          letter-spacing: 0.04em;
+          margin-top: -1px;
         }}
         .live-pill {{
           display: inline-flex;
@@ -465,7 +526,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           color: #e2e8f0;
         }}
         .light .live-pill {{
-          background: rgba(255, 255, 255, 0.78);
+          background: rgba(255, 255, 255, 0.85);
           border: 1px solid rgba(37, 99, 235, 0.24);
           color: #1e293b;
         }}
@@ -483,7 +544,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
         }}
         .headline-wrap h1 {{
-          font-size: 1.48rem;
+          font-size: 1.45rem;
           font-weight: 800;
           letter-spacing: -0.015em;
           line-height: 1.22;
@@ -491,26 +552,26 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
         .headline-wrap p {{
           font-size: 0.88rem;
           opacity: 0.82;
-          margin-top: 5px;
+          margin-top: 4px;
           line-height: 1.38;
         }}
         .meta-strip {{
           display: flex;
           align-items: center;
-          justify-content: space-between;
           gap: 10px;
           flex-wrap: wrap;
-          font-size: 0.77rem;
-          opacity: 0.78;
+          font-size: 0.78rem;
+          opacity: 0.82;
           font-weight: 500;
         }}
         @media (max-width: 600px) {{
           .hero-root {{ height: 214px; border-radius: 14px; }}
-          .hero-content {{ padding: 15px 16px; }}
-          .headline-wrap h1 {{ font-size: 1.18rem; }}
-          .headline-wrap p {{ font-size: 0.8rem; }}
+          .hero-content {{ padding: 14px 16px; }}
+          .logo-plaque {{ padding: 5px 11px; border-radius: 10px; }}
+          .custom-logo {{ max-height: 31px; max-width: 145px; }}
+          .headline-wrap h1 {{ font-size: 1.16rem; }}
+          .headline-wrap p {{ font-size: 0.79rem; }}
           .live-pill {{ font-size: 0.72rem; padding: 4px 10px; }}
-          .hint-txt {{ display: none; }}
         }}
       </style>
     </head>
@@ -533,7 +594,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
 
           <div class="meta-strip">
             <span>📅 <strong id="dateLabel"></strong> &nbsp;•&nbsp; 👥 <strong>{active_rm_count} Active RM Teams</strong></span>
-            <span class="hint-txt">✨ Move cursor or tap to interact</span>
           </div>
         </div>
       </div>
@@ -544,33 +604,33 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           const TODAY_STR = {today_json};
           document.getElementById("dateLabel").textContent = TODAY_STR;
 
-          // 1. Render Custom Logo OR Animated CognoSpace Orbital Vector Mark
+          // 1. Render Custom Logo in Crisp White Plaque OR High-Contrast CognoSpace Plaque
           const brandEl = document.getElementById("brandContainer");
           if (LOGO_SRC) {{
+            const plaque = document.createElement("div");
+            plaque.className = "logo-plaque";
             const img = document.createElement("img");
             img.src = LOGO_SRC;
             img.alt = "CognoSpace";
             img.className = "custom-logo";
-            brandEl.appendChild(img);
+            plaque.appendChild(img);
+            brandEl.appendChild(plaque);
           }} else {{
             brandEl.innerHTML = `
-              <svg class="orbit-svg" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <circle cx="22" cy="22" r="19" stroke="rgba(56,189,248,0.28)" stroke-width="1.5" stroke-dasharray="4 3"/>
-                <g class="orbit-ring">
-                  <ellipse cx="22" cy="22" rx="17" ry="7.5" transform="rotate(-24 22 22)" stroke="#38bdf8" stroke-width="2"/>
-                  <circle cx="37" cy="16" r="3" fill="#f59e0b"/>
-                </g>
-                <circle cx="22" cy="22" r="7.5" fill="url(#csCoreGrad)"/>
-                <defs>
-                  <linearGradient id="csCoreGrad" x1="14" y1="14" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-                    <stop stop-color="#38bdf8"/>
-                    <stop offset="1" stop-color="#2563eb"/>
-                  </linearGradient>
-                </defs>
-              </svg>
-              <div>
-                <span class="brand-name">COGNOSPACE</span>
-                <span class="brand-tag">STEM • ROBOTICS • INNOVATION</span>
+              <div class="fallback-wordmark">
+                <svg class="orbit-svg" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <circle cx="22" cy="22" r="18" stroke="#f58220" stroke-width="3" stroke-dasharray="85 28"/>
+                  <g class="orbit-ring">
+                    <ellipse cx="22" cy="22" rx="14" ry="6.5" transform="rotate(-24 22 22)" stroke="#2563eb" stroke-width="2"/>
+                    <circle cx="34" cy="17" r="2.8" fill="#f58220"/>
+                  </g>
+                  <circle cx="22" cy="22" r="7" fill="#374151"/>
+                  <circle cx="22" cy="22" r="2.8" fill="#ffffff"/>
+                </svg>
+                <div>
+                  <div><span class="wm-cogno">Cogno</span><span class="wm-space">Space</span></div>
+                  <span class="wm-sub">Experiential Learning</span>
+                </div>
               </div>
             `;
           }}
@@ -697,7 +757,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -
           function animate() {{
             ctx.clearRect(0, 0, width, height);
             const nodeColor = isDark ? "56, 189, 248" : "37, 99, 235";
-            const accentColor = isDark ? "245, 158, 11" : "8, 145, 178";
+            const accentColor = isDark ? "245, 130, 32" : "234, 88, 12";
 
             for (let i = 0; i < nodes.length; i++) {{
               const n = nodes[i];
@@ -854,7 +914,7 @@ def render_update_form(
     with info_c1:
         if existing_entry:
             st.success(
-                f"✅ Saved at **{existing_entry['updated_at']}** — forgot something? Edit any box below and click Save again to send an updated snapshot."
+                f"✅ Saved at **{existing_entry['updated_at']}** — forgot something today? Edit any box below and click Save again to send an updated snapshot."
             )
         else:
             st.caption("💡 Enter one point per line in whichever boxes apply to your day.")
@@ -1099,6 +1159,9 @@ def render_board_view(
 # ---------------------------------------------------------------------------
 # SINGLE MAIN LINK SIGN-IN GATE (WITH INTERACTIVE COGNOSPACE HERO)
 # ---------------------------------------------------------------------------
+LOGO_DATA_SRC = resolve_logo_src()
+
+
 def render_login_screen() -> None:
     active_rms = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
     today_label = datetime.now(IST).strftime("%a, %d %b %Y")
@@ -1108,6 +1171,7 @@ def render_login_screen() -> None:
         render_interactive_cognospace_hero(
             active_rm_count=len(active_rms),
             today_label=today_label,
+            logo_src=LOGO_DATA_SRC,
         )
 
         role_choice = st.radio(
@@ -1259,7 +1323,7 @@ def render_login_screen() -> None:
 
 
 # ===========================================================================
-# MAIN ROUTER: STRICT ROLE-ISOLATED VIEWS
+# MAIN ROUTER: STRICT ROLE-ISOLATED VIEWS & DATE RULES
 # ===========================================================================
 auth = st.session_state.get("auth")
 
@@ -1268,23 +1332,41 @@ if not auth:
     st.stop()
 
 today_ist = datetime.now(IST).date()
-top_hdr_col, top_date_col, top_out_col = st.columns([3.2, 1.1, 0.8])
+allow_edu_past = get_secret("ALLOW_EDUCATOR_PAST_EDITS", "false").strip().lower() in ("true", "1", "yes")
+
+top_hdr_col, top_date_col, top_out_col = st.columns([3.2, 1.15, 0.8])
 
 with top_date_col:
-    selected_date: date = st.date_input(
-        "Report Date (IST)",
-        value=today_ist,
-        max_value=today_ist,
-        label_visibility="collapsed",
-    )
+    if auth["role"] == "EDUCATOR" and not allow_edu_past:
+        # Lock Educators strictly to Today's IST date (no past-date edits and no future entries)
+        selected_date: date = today_ist
+        st.markdown(
+            f"<div class='cs-today-lock'>📅 Today • {today_ist.strftime('%d %b %Y')}</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        # RMs and Associate Manager can inspect/edit past dates, while future dates remain blocked
+        selected_date = st.date_input(
+            "Report Date (IST)",
+            value=today_ist,
+            max_value=today_ist,
+            label_visibility="collapsed",
+        )
+
 with top_out_col:
     if st.button("🚪 Sign Out", use_container_width=True):
         st.session_state.pop("auth", None)
         st.session_state.pop("_active_form_key", None)
         st.rerun()
 
+ws_brand_html = (
+    f"<div class='cs-ws-logo-pill'><img src='{LOGO_DATA_SRC}' alt='CognoSpace'/></div>"
+    if LOGO_DATA_SRC
+    else ""
+)
+
 # ---------------------------------------------------------------------------
-# VIEW 1: EDUCATOR VIEW (SINGLE FORM ONLY — NO EXTRA TABS OR OTHER TEAMS)
+# VIEW 1: EDUCATOR VIEW (SINGLE FORM ONLY — TODAY-LOCKED & ISOLATED)
 # ---------------------------------------------------------------------------
 if auth["role"] == "EDUCATOR":
     edu_name = auth["member_name"]
@@ -1297,9 +1379,9 @@ if auth["role"] == "EDUCATOR":
             f"""
             <div class="cs-workspace-bar cs-workspace-edu">
               <div class="cs-ws-left">
-                <div class="cs-ws-badge">🎓</div>
+                {ws_brand_html or "<div class='cs-ws-badge'>🎓</div>"}
                 <div>
-                  <p class="cs-ws-title">CognoSpace Daily Update — {edu_name}</p>
+                  <p class="cs-ws-title">Daily Update — {edu_name}</p>
                   <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Reporting to <strong>RM {owner_rm}</strong></p>
                 </div>
               </div>
@@ -1331,9 +1413,9 @@ elif auth["role"] == "RM":
             f"""
             <div class="cs-workspace-bar">
               <div class="cs-ws-left">
-                <div class="cs-ws-badge">👔</div>
+                {ws_brand_html or "<div class='cs-ws-badge'>👔</div>"}
                 <div>
-                  <p class="cs-ws-title">CognoSpace RM Workspace — {rm_name}</p>
+                  <p class="cs-ws-title">RM Workspace — {rm_name}</p>
                   <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Your RM Update &amp; <strong>{rm_name}'s Educators</strong></p>
                 </div>
               </div>
@@ -1522,9 +1604,9 @@ elif auth["role"] == "MANAGER":
             f"""
             <div class="cs-workspace-bar">
               <div class="cs-ws-left">
-                <div class="cs-ws-badge">🛡️</div>
+                {ws_brand_html or "<div class='cs-ws-badge'>🛡️</div>"}
                 <div>
-                  <p class="cs-ws-title">CognoSpace Associate Manager Portal</p>
+                  <p class="cs-ws-title">Associate Manager Portal</p>
                   <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Consolidated RM Daily Updates &amp; CEO Snapshot</p>
                 </div>
               </div>
