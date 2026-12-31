@@ -1,6 +1,8 @@
 """
-Snapshot Generator (PNG + Excel) and Automated Notification Sender (Email + Google Chat).
-Replaces manual Excel screenshot cropping for the Associate Manager and CEO.
+Snapshot Generator (PNG + Excel) and Strictly Isolated Notification Dispatcher (V2).
+- Core RM Team ("RM"): Sends to Associate Manager (MANAGER_EMAIL + CC_EMAILS + GCHAT_WEBHOOK_URL).
+- Educator Teams ("EDUCATOR"): Sends STRICTLY to that specific RM's email/webhook ONLY
+  (ignores Associate Manager, global CC_EMAILS, and other RMs).
 """
 
 from __future__ import annotations
@@ -8,6 +10,7 @@ from __future__ import annotations
 import html
 import io
 import json
+import re
 import smtplib
 import textwrap
 import urllib.request
@@ -66,28 +69,42 @@ def split_bullets(raw_text: str) -> list[str]:
     return cleaned
 
 
-def generate_ceo_snapshot_png(
+def _team_labels(team_meta: dict | None) -> tuple[str, str, str]:
+    if not team_meta or team_meta.get("team_type") == "RM":
+        return ("RM Daily Update", "RMs", "RM_Daily_Update")
+    owner_rm = team_meta.get("owner_rm") or team_meta.get("team_name") or "RM"
+    safe_slug = re.sub(r"[^A-Za-z0-9]+", "_", owner_rm).strip("_")
+    return (
+        f"Educator Daily Update (RM: {owner_rm})",
+        "Educators",
+        f"Educator_Update_{safe_slug}",
+    )
+
+
+def generate_snapshot_png(
     report_date: date,
     team_names: list[str],
-    updates_by_rm: dict[str, dict],
+    updates_by_member: dict[str, dict],
+    team_meta: dict | None = None,
 ) -> bytes:
-    """Renders an executive-ready PNG table image ready to forward directly to the CEO."""
-    font_title = _load_font(25, bold=True)
+    title_prefix, role_noun, _ = _team_labels(team_meta)
+
+    font_title = _load_font(24, bold=True)
     font_sub = _load_font(14, bold=False)
     font_hdr = _load_font(16, bold=True)
     font_cat = _load_font(14, bold=True)
     font_cell = _load_font(14, bold=False)
 
     cat_col_w = 220
-    rm_col_w = 255
+    col_w = 255
     pad = 14
     line_h = 20
     margin = 28
-    banner_h = 84
+    banner_h = 86
     header_row_h = 48
 
     cols = team_names if team_names else ["Team"]
-    table_w = cat_col_w + rm_col_w * len(cols)
+    table_w = max(720, cat_col_w + col_w * len(cols))
 
     wrapped_grid: dict[tuple[str, str], list[str]] = {}
     row_heights: list[int] = []
@@ -95,8 +112,8 @@ def generate_ceo_snapshot_png(
     for key, label, _ in SECTIONS:
         cat_lines = textwrap.wrap(label, width=22)
         max_lines = len(cat_lines)
-        for rm in cols:
-            entry = updates_by_rm.get(rm)
+        for member in cols:
+            entry = updates_by_member.get(member)
             if not entry:
                 lines = ["(Pending)"]
             elif entry.get("is_leave"):
@@ -110,7 +127,7 @@ def generate_ceo_snapshot_png(
                     for b in bullets:
                         wrapped = textwrap.wrap(f"• {b}", width=29) or ["-"]
                         lines.extend([wrapped[0]] + [f"  {w}" for w in wrapped[1:]])
-            wrapped_grid[(key, rm)] = lines
+            wrapped_grid[(key, member)] = lines
             max_lines = max(max_lines, len(lines))
         row_heights.append(max(66, max_lines * line_h + pad * 2))
 
@@ -120,23 +137,24 @@ def generate_ceo_snapshot_png(
     img = Image.new("RGB", (total_w, total_h), "#F8FAFC")
     draw = ImageDraw.Draw(img)
 
+    banner_color = "#0F172A" if (not team_meta or team_meta.get("team_type") == "RM") else "#1E3A8A"
     draw.rounded_rectangle(
         [margin, margin, margin + table_w, margin + banner_h - 12],
         radius=10,
-        fill="#0F172A",
+        fill=banner_color,
     )
     draw.text(
         (margin + 20, margin + 14),
-        f"RM Daily Update — {report_date.strftime('%d %b %Y (%A)')}",
+        f"{title_prefix} — {report_date.strftime('%d %b %Y (%A)')}",
         fill="#FFFFFF",
         font=font_title,
     )
-    done_cnt = sum(1 for rm in cols if rm in updates_by_rm)
+    done_cnt = sum(1 for m in team_names if m in updates_by_member)
     ts_str = datetime.now(IST).strftime("%I:%M %p IST")
     draw.text(
         (margin + 20, margin + 46),
-        f"Completion: {done_cnt}/{len(cols)} RMs  |  Generated: {ts_str}",
-        fill="#94A3B8",
+        f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}",
+        fill="#CBD5E1",
         font=font_sub,
     )
 
@@ -148,13 +166,13 @@ def generate_ceo_snapshot_png(
     )
     draw.text((margin + pad, y + 14), "Update Category", fill="#FFFFFF", font=font_hdr)
 
-    for idx, rm in enumerate(cols):
-        x0 = margin + cat_col_w + idx * rm_col_w
-        entry = updates_by_rm.get(rm)
+    for idx, member in enumerate(cols):
+        x0 = margin + cat_col_w + idx * col_w
+        entry = updates_by_member.get(member)
         is_leave = bool(entry and entry.get("is_leave"))
         bg = "#78350F" if is_leave else ("#1E293B" if entry else "#64748B")
-        title = f"{rm} (Leave)" if is_leave else rm
-        draw.rectangle([x0, y, x0 + rm_col_w, y + header_row_h], fill=bg, outline="#CBD5E1")
+        title = f"{member} (Leave)" if is_leave else member
+        draw.rectangle([x0, y, x0 + col_w, y + header_row_h], fill=bg, outline="#CBD5E1")
         draw.text((x0 + pad, y + 14), title, fill="#FFFFFF", font=font_hdr)
 
     y += header_row_h
@@ -165,13 +183,13 @@ def generate_ceo_snapshot_png(
         for l_idx, line in enumerate(textwrap.wrap(label, width=22)):
             draw.text((margin + pad, y + pad + l_idx * line_h), line, fill="#1E293B", font=font_cat)
 
-        for c_idx, rm in enumerate(cols):
-            x0 = margin + cat_col_w + c_idx * rm_col_w
-            entry = updates_by_rm.get(rm)
+        for c_idx, member in enumerate(cols):
+            x0 = margin + cat_col_w + c_idx * col_w
+            entry = updates_by_member.get(member)
             is_leave = bool(entry and entry.get("is_leave"))
             cell_bg = "#FFFBEB" if is_leave else "#FFFFFF"
-            draw.rectangle([x0, y, x0 + rm_col_w, y + rh], fill=cell_bg, outline="#CBD5E1")
-            for l_idx, line in enumerate(wrapped_grid[(key, rm)]):
+            draw.rectangle([x0, y, x0 + col_w, y + rh], fill=cell_bg, outline="#CBD5E1")
+            for l_idx, line in enumerate(wrapped_grid[(key, member)]):
                 if line == "ON LEAVE":
                     color, fnt = "#B45309", font_cat
                 elif line in ("-", "(Pending)"):
@@ -183,7 +201,7 @@ def generate_ceo_snapshot_png(
 
     draw.text(
         (margin, y + 10),
-        "Automated RM Daily Update Portal • Ready for Executive Review",
+        f"Automated {title_prefix} Portal",
         fill="#64748B",
         font=font_sub,
     )
@@ -196,9 +214,8 @@ def generate_ceo_snapshot_png(
 def generate_excel_bytes(
     report_date: date,
     team_names: list[str],
-    updates_by_rm: dict[str, dict],
+    updates_by_member: dict[str, dict],
 ) -> bytes:
-    """Exports the day's updates in the exact classic RM Daily Update.xlsx layout."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = report_date.strftime("%b %Y")
@@ -216,8 +233,9 @@ def generate_excel_bytes(
     ws.cell(1, 2, "Category").fill = hdr_fill
     ws.cell(1, 2).font = hdr_font
 
-    for idx, rm in enumerate(team_names, start=3):
-        c = ws.cell(1, idx, rm)
+    cols = team_names if team_names else ["Team"]
+    for idx, member in enumerate(cols, start=3):
+        c = ws.cell(1, idx, member)
         c.fill = hdr_fill
         c.font = hdr_font
         c.alignment = Alignment(horizontal="center", vertical="center")
@@ -233,16 +251,16 @@ def generate_excel_bytes(
     start_day_row = curr_row
     for key, min_slots in row_slots:
         max_items = min_slots
-        per_rm_items: dict[str, list[str]] = {}
-        for rm in team_names:
-            entry = updates_by_rm.get(rm)
+        per_member_items: dict[str, list[str]] = {}
+        for member in cols:
+            entry = updates_by_member.get(member)
             if not entry:
                 items = []
             elif entry.get("is_leave"):
                 items = ["ON LEAVE"] if key == "priorities" else []
             else:
                 items = split_bullets(entry.get(key, ""))
-            per_rm_items[rm] = items
+            per_member_items[member] = items
             max_items = max(max_items, len(items))
 
         sec_start = curr_row
@@ -252,8 +270,8 @@ def generate_excel_bytes(
             ws.cell(r, 2).fill = cat_fill
             ws.cell(r, 2).border = border
             ws.cell(r, 1).border = border
-            for c_idx, rm in enumerate(team_names, start=3):
-                val = per_rm_items[rm][offset] if offset < len(per_rm_items[rm]) else ""
+            for c_idx, member in enumerate(cols, start=3):
+                val = per_member_items[member][offset] if offset < len(per_member_items[member]) else ""
                 cell = ws.cell(r, c_idx, val)
                 cell.font = reg_font
                 cell.border = border
@@ -283,20 +301,22 @@ def generate_excel_bytes(
 
 def build_matrix_html(
     team_names: list[str],
-    updates_by_rm: dict[str, dict],
+    updates_by_member: dict[str, dict],
 ) -> str:
-    """Renders a clean, responsive matrix table for both the Streamlit UI and HTML email."""
+    if not team_names:
+        return "<p style='color:#64748b;'>No active members added to this team yet.</p>"
+
     th_cells = "".join(
-        f"<th style='padding:11px 13px;background:#1e293b;color:#ffffff;border:1px solid #cbd5e1;text-align:left;min-width:170px;'>{html.escape(rm)}</th>"
-        for rm in team_names
+        f"<th style='padding:11px 13px;background:#1e293b;color:#ffffff;border:1px solid #cbd5e1;text-align:left;min-width:170px;'>{html.escape(m)}</th>"
+        for m in team_names
     )
     body_rows = []
     for key, label, bg in SECTIONS:
         tds = [
             f"<td style='padding:11px 13px;background:{bg};font-weight:700;color:#1e293b;border:1px solid #cbd5e1;min-width:185px;'>{html.escape(label)}</td>"
         ]
-        for rm in team_names:
-            entry = updates_by_rm.get(rm)
+        for m in team_names:
+            entry = updates_by_member.get(m)
             if not entry:
                 content = "<span style='color:#94a3b8;font-style:italic;'>Pending</span>"
             elif entry.get("is_leave"):
@@ -337,54 +357,81 @@ def build_matrix_html(
     """
 
 
+def resolve_isolated_recipients(config: dict, team_meta: dict) -> tuple[str, str, str]:
+    """
+    STRICT RECIPIENT ISOLATION:
+    - 'RM' board -> Associate Manager (MANAGER_EMAIL + global CC_EMAILS + global GCHAT_WEBHOOK_URL).
+    - 'EDUCATOR' board -> ONLY that specific RM's email & webhook (ignores Associate Manager & CC_EMAILS).
+    """
+    is_rm_board = team_meta.get("team_type") == "RM"
+    if is_rm_board:
+        to_email = (team_meta.get("recipient_email") or config.get("MANAGER_EMAIL") or "").strip()
+        cc_emails = (config.get("CC_EMAILS") or "").strip()
+        webhook_url = (team_meta.get("webhook_url") or config.get("GCHAT_WEBHOOK_URL") or "").strip()
+    else:
+        to_email = (team_meta.get("recipient_email") or "").strip()
+        cc_emails = ""
+        webhook_url = (team_meta.get("webhook_url") or "").strip()
+    return to_email, cc_emails, webhook_url
+
+
 def dispatch_notifications(
     config: dict,
+    team_meta: dict,
     report_date: date,
     team_names: list[str],
-    updates_by_rm: dict[str, dict],
+    updates_by_member: dict[str, dict],
     triggered_by: str,
 ) -> tuple[bool, str]:
-    channels_sent = []
-    errors = []
-
-    png_bytes = generate_ceo_snapshot_png(report_date, team_names, updates_by_rm)
-    xlsx_bytes = generate_excel_bytes(report_date, team_names, updates_by_rm)
-    date_str = report_date.isoformat()
-    date_label = report_date.strftime("%d %b %Y (%A)")
+    title_prefix, role_noun, file_prefix = _team_labels(team_meta)
+    to_email, cc_emails, webhook_url = resolve_isolated_recipients(config, team_meta)
 
     smtp_user = (config.get("SMTP_USER") or "").strip()
     smtp_pass = (config.get("SMTP_PASSWORD") or "").strip()
-    manager_email = (config.get("MANAGER_EMAIL") or "").strip()
-    cc_emails = (config.get("CC_EMAILS") or "").strip()
     smtp_host = (config.get("SMTP_HOST") or "smtp.gmail.com").strip()
     smtp_port = int(config.get("SMTP_PORT") or 465)
 
-    if smtp_user and smtp_pass and manager_email:
+    if not to_email and not webhook_url:
+        owner = team_meta.get("owner_rm") or "this RM"
+        return (
+            False,
+            f"No email address configured for RM {owner} yet. Add {owner}'s email in Team Controls and click Send Now.",
+        )
+
+    channels_sent = []
+    errors = []
+
+    png_bytes = generate_snapshot_png(report_date, team_names, updates_by_member, team_meta)
+    xlsx_bytes = generate_excel_bytes(report_date, team_names, updates_by_member)
+    date_str = report_date.isoformat()
+    date_label = report_date.strftime("%d %b %Y (%A)")
+
+    if to_email and smtp_user and smtp_pass:
         try:
             msg = EmailMessage()
             msg["Subject"] = (
-                f"RM Daily Update — {report_date.strftime('%d %b %Y')} "
-                f"(All {len(team_names)} RMs Completed)"
+                f"{title_prefix} — {report_date.strftime('%d %b %Y')} "
+                f"(All {len(team_names)} {role_noun} Completed)"
             )
             msg["From"] = smtp_user
-            msg["To"] = manager_email
+            msg["To"] = to_email
             if cc_emails:
                 msg["Cc"] = cc_emails
 
             msg.set_content(
-                f"All active RMs ({', '.join(team_names)}) have completed their daily updates for {date_str}.\n"
+                f"All active {role_noun} ({', '.join(team_names)}) have completed their daily updates for {date_str}.\n"
                 f"Final update submitted by: {triggered_by}.\n\n"
-                f"The high-resolution CEO Snapshot PNG and Excel sheet are attached."
+                f"The high-resolution PNG snapshot and Excel sheet are attached."
             )
             email_html = f"""
             <div style="font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;max-width:1250px;">
-              <h2 style="margin-bottom:4px;color:#0f172a;">RM Daily Update — {date_label}</h2>
+              <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}</h2>
               <p style="margin-top:0;color:#475569;font-size:14px;">
-                All <strong>{len(team_names)}</strong> active RMs have submitted their daily updates
+                All <strong>{len(team_names)}</strong> active {html.escape(role_noun)} have submitted their daily updates
                 (final entry by <strong>{html.escape(triggered_by)}</strong>).
-                The <strong>CEO-ready PNG snapshot</strong> is attached so you can forward it directly in one tap.
+                The high-resolution <strong>PNG snapshot</strong> and Excel report are attached.
               </p>
-              {build_matrix_html(team_names, updates_by_rm)}
+              {build_matrix_html(team_names, updates_by_member)}
             </div>
             """
             msg.add_alternative(email_html, subtype="html")
@@ -392,13 +439,13 @@ def dispatch_notifications(
                 png_bytes,
                 maintype="image",
                 subtype="png",
-                filename=f"RM_Daily_Update_{date_str}.png",
+                filename=f"{file_prefix}_{date_str}.png",
             )
             msg.add_attachment(
                 xlsx_bytes,
                 maintype="application",
                 subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                filename=f"RM_Daily_Update_{date_str}.xlsx",
+                filename=f"{file_prefix}_{date_str}.xlsx",
             )
 
             if smtp_port == 465:
@@ -411,29 +458,31 @@ def dispatch_notifications(
                     server.login(smtp_user, smtp_pass)
                     server.send_message(msg)
 
-            channels_sent.append(f"Email ({manager_email})")
+            channels_sent.append(f"Email ({to_email})")
         except Exception as exc:
             errors.append(f"Email error: {exc}")
+    elif to_email and not (smtp_user and smtp_pass):
+        errors.append("SMTP_USER / SMTP_PASSWORD missing in Streamlit Secrets.")
 
-    webhook_url = (config.get("GCHAT_WEBHOOK_URL") or "").strip()
-    app_url = (config.get("APP_URL") or "").strip()
+    app_url = (config.get("APP_URL") or "").strip().rstrip("/")
     if webhook_url:
         try:
             lines = [
-                f"*✅ RM Daily Update Completed — {date_label}*",
-                f"Final update submitted by *{triggered_by}* ({len(team_names)}/{len(team_names)} RMs done).",
+                f"*✅ {title_prefix} Completed — {date_label}*",
+                f"Final update submitted by *{triggered_by}* ({len(team_names)}/{len(team_names)} {role_noun} done).",
                 "",
             ]
-            for rm in team_names:
-                entry = updates_by_rm.get(rm, {})
+            for m in team_names:
+                entry = updates_by_member.get(m, {})
                 if entry.get("is_leave"):
-                    lines.append(f"• *{rm}*: _On Leave_")
+                    lines.append(f"• *{m}*: _On Leave_")
                 else:
                     top_items = split_bullets(entry.get("priorities", ""))[:3]
                     summary = "; ".join(top_items) if top_items else "Submitted"
-                    lines.append(f"• *{rm}*: {summary}")
+                    lines.append(f"• *{m}*: {summary}")
             if app_url:
-                lines.append(f"\n🔗 <{app_url}|Open Portal & Download CEO Snapshot PNG>")
+                team_link = f"{app_url}/?team={team_meta.get('team_id', 'rm_team')}"
+                lines.append(f"\n🔗 <{team_link}|Open Team Board & Download Snapshot PNG>")
 
             payload = json.dumps({"text": "\n".join(lines)}).encode("utf-8")
             req = urllib.request.Request(
@@ -451,9 +500,7 @@ def dispatch_notifications(
             errors.append(f"Webhook error: {exc}")
 
     if channels_sent and not errors:
-        return True, f"Sent via {', '.join(channels_sent)}"
+        return True, f"Sent strictly to {', '.join(channels_sent)}"
     if channels_sent and errors:
-        return True, f"Sent via {', '.join(channels_sent)} (Warnings: {'; '.join(errors)})"
-    if not smtp_user and not webhook_url:
-        return False, "Configure SMTP_USER/MANAGER_EMAIL or GCHAT_WEBHOOK_URL in Streamlit Secrets to enable live delivery."
+        return True, f"Sent to {', '.join(channels_sent)} (Warnings: {'; '.join(errors)})"
     return False, "; ".join(errors) or "Dispatch failed."
