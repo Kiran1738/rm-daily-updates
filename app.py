@@ -369,7 +369,7 @@ with tab_submit:
                     st.rerun()
 
         is_leave = st.toggle(
-            f"🏖️ I am on Leave today (counts as completed so {recipient_label}'s automatic report isn't blocked)",
+            f"🏖️ I am on Leave today",
             key="f_leave",
         )
 
