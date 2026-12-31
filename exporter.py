@@ -1,8 +1,9 @@
 """
-Snapshot Generator (PNG + Excel) and Google Chat Visual Snapshot / Email Dispatcher (V4).
-- Adds `[Updated #2]` revision badges when an Educator or RM updates an entry later on the same day.
-- Supports Google Chat Snapshot-Only mode as well as Email or Both.
-- Keeps RM snapshots routed to Associate Manager and Educator snapshots isolated to their respective RM.
+Snapshot Generator (PNG + Excel), Theme-Adaptive Matrix Renderer, and GChat / Email Dispatcher (V5).
+- Theme-Adaptive & Responsive UI Matrix: Adapts automatically to Dark/Light themes and mobile/desktop screens.
+- CognoSpace Branded PNG Snapshot: Renders an executive CognoSpace orbital badge (or custom logo.png if present)
+  and `[Updated #N]` revision tags for same-day edits.
+- Strict Recipient Isolation: RM board -> Associate Manager; Educator boards -> Respective RM only.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import base64
 import html
 import io
 import json
+import os
 import re
 import smtplib
 import textwrap
@@ -27,11 +29,18 @@ from PIL import Image, ImageDraw, ImageFont
 IST = ZoneInfo("Asia/Kolkata")
 
 SECTIONS = [
-    ("priorities", "Key Priorities Addressed for the day", "#EEF2FF"),
-    ("sessions", "Classroom Sessions conducted", "#F0FDF4"),
-    ("contributions", "Other contributions of the day", "#FFFBEB"),
-    ("next_plan", "Plan for the next day", "#FDF2F8"),
+    ("priorities", "Key Priorities Addressed for the day", "#EEF2FF", "priorities"),
+    ("sessions", "Classroom Sessions conducted", "#F0FDF4", "sessions"),
+    ("contributions", "Other contributions of the day", "#FFFBEB", "contributions"),
+    ("next_plan", "Plan for the next day", "#FDF2F8", "nextplan"),
 ]
+
+LOGO_CANDIDATES = (
+    "cognospace_logo.png",
+    "logo.png",
+    "assets/cognospace_logo.png",
+    "assets/logo.png",
+)
 
 
 def _load_font(size: int, bold: bool = False):
@@ -83,6 +92,55 @@ def _team_labels(team_meta: dict | None) -> tuple[str, str, str]:
     )
 
 
+def _draw_cognospace_brand(
+    img: Image.Image,
+    draw: ImageDraw.Draw,
+    right_x: int,
+    top_y: int,
+    logo_path: str | None = None,
+) -> None:
+    """Draws custom logo.png if present in repo, otherwise renders a crisp CognoSpace orbital badge."""
+    chosen_logo = None
+    search_paths = ([logo_path] if logo_path else []) + list(LOGO_CANDIDATES)
+    for candidate in search_paths:
+        if candidate and os.path.isfile(candidate):
+            chosen_logo = candidate
+            break
+
+    if chosen_logo:
+        try:
+            logo_img = Image.open(chosen_logo).convert("RGBA")
+            max_h = 48
+            ratio = min(180 / max(1, logo_img.width), max_h / max(1, logo_img.height))
+            new_size = (max(1, int(logo_img.width * ratio)), max(1, int(logo_img.height * ratio)))
+            logo_img = logo_img.resize(new_size, Image.Resampling.LANCZOS)
+            paste_x = right_x - new_size[0] - 18
+            paste_y = top_y + (76 - new_size[1]) // 2
+            img.paste(logo_img, (paste_x, paste_y), logo_img)
+            return
+        except Exception:
+            pass
+
+    # Vector-style CognoSpace orbital emblem + wordmark pill
+    badge_w, badge_h = 186, 44
+    bx0 = right_x - badge_w - 18
+    by0 = top_y + 16
+    draw.rounded_rectangle(
+        [bx0, by0, bx0 + badge_w, by0 + badge_h],
+        radius=22,
+        fill="#1E293B",
+        outline="#38BDF8",
+        width=2,
+    )
+    cx, cy = bx0 + 24, by0 + 22
+    draw.ellipse([cx - 12, cy - 6, cx + 12, cy + 6], outline="#38BDF8", width=2)
+    draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill="#60A5FA")
+    draw.ellipse([cx + 9, cy - 8, cx + 14, cy - 3], fill="#F59E0B")
+
+    font_brand = _load_font(14, bold=True)
+    draw.text((bx0 + 44, by0 + 13), "COGNOSPACE", fill="#F8FAFC", font=font_brand)
+
+
 def generate_snapshot_png(
     report_date: date,
     team_names: list[str],
@@ -90,11 +148,13 @@ def generate_snapshot_png(
     team_meta: dict | None = None,
     revision_number: int = 1,
     triggered_by: str = "",
+    logo_path: str | None = None,
 ) -> bytes:
+    """Renders a high-contrast PNG table snapshot with CognoSpace branding and revision tags."""
     title_prefix, role_noun, _ = _team_labels(team_meta)
     rev_tag = f"  [Updated #{revision_number}]" if revision_number > 1 else ""
 
-    font_title = _load_font(24, bold=True)
+    font_title = _load_font(23, bold=True)
     font_sub = _load_font(14, bold=False)
     font_hdr = _load_font(16, bold=True)
     font_cat = _load_font(14, bold=True)
@@ -105,16 +165,16 @@ def generate_snapshot_png(
     pad = 14
     line_h = 20
     margin = 28
-    banner_h = 86
+    banner_h = 88
     header_row_h = 48
 
     cols = team_names if team_names else ["Team"]
-    table_w = max(760, cat_col_w + col_w * len(cols))
+    table_w = max(920, cat_col_w + col_w * len(cols))
 
     wrapped_grid: dict[tuple[str, str], list[str]] = {}
     row_heights: list[int] = []
 
-    for key, label, _ in SECTIONS:
+    for key, label, _, _ in SECTIONS:
         cat_lines = textwrap.wrap(label, width=22)
         max_lines = len(cat_lines)
         for member in cols:
@@ -145,7 +205,7 @@ def generate_snapshot_png(
     banner_color = "#0F172A" if (not team_meta or team_meta.get("team_type") == "RM") else "#1E3A8A"
     draw.rounded_rectangle(
         [margin, margin, margin + table_w, margin + banner_h - 12],
-        radius=10,
+        radius=12,
         fill=banner_color,
     )
     draw.text(
@@ -158,11 +218,15 @@ def generate_snapshot_png(
     ts_str = datetime.now(IST).strftime("%I:%M %p IST")
     by_note = f"  |  Updated by: {triggered_by}" if (revision_number > 1 and triggered_by) else ""
     draw.text(
-        (margin + 20, margin + 46),
+        (margin + 20, margin + 47),
         f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}{by_note}",
         fill="#CBD5E1",
         font=font_sub,
     )
+
+    _draw_cognospace_brand(img, draw, margin + table_w, margin, logo_path=logo_path)
+
+    dyn_col_w = max(col_w, (table_w - cat_col_w) // max(1, len(cols)))
 
     y = margin + banner_h
     draw.rectangle(
@@ -173,28 +237,30 @@ def generate_snapshot_png(
     draw.text((margin + pad, y + 14), "Update Category", fill="#FFFFFF", font=font_hdr)
 
     for idx, member in enumerate(cols):
-        x0 = margin + cat_col_w + idx * col_w
+        x0 = margin + cat_col_w + idx * dyn_col_w
+        x1 = (margin + table_w) if idx == len(cols) - 1 else (x0 + dyn_col_w)
         entry = updates_by_member.get(member)
         is_leave = bool(entry and entry.get("is_leave"))
         bg = "#78350F" if is_leave else ("#1E293B" if entry else "#64748B")
         title = f"{member} (Leave)" if is_leave else member
-        draw.rectangle([x0, y, x0 + col_w, y + header_row_h], fill=bg, outline="#CBD5E1")
+        draw.rectangle([x0, y, x1, y + header_row_h], fill=bg, outline="#CBD5E1")
         draw.text((x0 + pad, y + 14), title, fill="#FFFFFF", font=font_hdr)
 
     y += header_row_h
 
-    for r_idx, (key, label, cat_bg) in enumerate(SECTIONS):
+    for r_idx, (key, label, cat_bg, _) in enumerate(SECTIONS):
         rh = row_heights[r_idx]
         draw.rectangle([margin, y, margin + cat_col_w, y + rh], fill=cat_bg, outline="#CBD5E1")
         for l_idx, line in enumerate(textwrap.wrap(label, width=22)):
             draw.text((margin + pad, y + pad + l_idx * line_h), line, fill="#1E293B", font=font_cat)
 
         for c_idx, member in enumerate(cols):
-            x0 = margin + cat_col_w + c_idx * col_w
+            x0 = margin + cat_col_w + c_idx * dyn_col_w
+            x1 = (margin + table_w) if c_idx == len(cols) - 1 else (x0 + dyn_col_w)
             entry = updates_by_member.get(member)
             is_leave = bool(entry and entry.get("is_leave"))
             cell_bg = "#FFFBEB" if is_leave else "#FFFFFF"
-            draw.rectangle([x0, y, x0 + col_w, y + rh], fill=cell_bg, outline="#CBD5E1")
+            draw.rectangle([x0, y, x1, y + rh], fill=cell_bg, outline="#CBD5E1")
             for l_idx, line in enumerate(wrapped_grid[(key, member)]):
                 if line == "ON LEAVE":
                     color, fnt = "#B45309", font_cat
@@ -207,7 +273,7 @@ def generate_snapshot_png(
 
     draw.text(
         (margin, y + 10),
-        f"Automated {title_prefix} Portal",
+        f"CognoSpace • Automated {title_prefix} Portal",
         fill="#64748B",
         font=font_sub,
     )
@@ -251,7 +317,7 @@ def generate_excel_bytes(
     ws.column_dimensions["B"].width = 34
 
     row_slots = [("priorities", 4), ("sessions", 2), ("contributions", 4), ("next_plan", 4)]
-    label_map = {k: lbl for k, lbl, _ in SECTIONS}
+    label_map = {k: lbl for k, lbl, _, _ in SECTIONS}
 
     curr_row = 2
     start_day_row = curr_row
@@ -308,59 +374,199 @@ def generate_excel_bytes(
 def build_matrix_html(
     team_names: list[str],
     updates_by_member: dict[str, dict],
+    for_email: bool = False,
 ) -> str:
+    """
+    Renders the consolidated team update matrix:
+    - `for_email=False` (Streamlit UI): Uses CSS custom properties (`var(--text-color)`,
+      `var(--secondary-background-color)`) and mobile media queries so it adapts cleanly
+      to Dark Mode, Light Mode, phones, tablets, and desktops.
+    - `for_email=True` (Email body): Uses explicit inline hex colors for Gmail/Outlook compatibility.
+    """
     if not team_names:
-        return "<p style='color:#64748b;'>No active members added to this team yet.</p>"
+        return "<p style='opacity:0.75;'>No active members added to this team yet.</p>"
 
-    th_cells = "".join(
-        f"<th style='padding:11px 13px;background:#1e293b;color:#ffffff;border:1px solid #cbd5e1;text-align:left;min-width:170px;'>{html.escape(m)}</th>"
-        for m in team_names
-    )
+    if for_email:
+        th_cells = "".join(
+            f"<th style='padding:11px 13px;background:#1e293b;color:#ffffff;border:1px solid #cbd5e1;text-align:left;min-width:170px;'>{html.escape(m)}</th>"
+            for m in team_names
+        )
+        body_rows = []
+        for key, label, bg, _ in SECTIONS:
+            tds = [
+                f"<td style='padding:11px 13px;background:{bg};font-weight:700;color:#1e293b;border:1px solid #cbd5e1;min-width:185px;'>{html.escape(label)}</td>"
+            ]
+            for m in team_names:
+                entry = updates_by_member.get(m)
+                if not entry:
+                    content = "<span style='color:#94a3b8;font-style:italic;'>Pending</span>"
+                elif entry.get("is_leave"):
+                    content = (
+                        "<span style='display:inline-block;padding:2px 8px;border-radius:99px;background:#fef3c7;color:#b45309;font-weight:700;font-size:12px;'>ON LEAVE</span>"
+                        if key == "priorities"
+                        else "<span style='color:#94a3b8;'>—</span>"
+                    )
+                else:
+                    bullets = split_bullets(entry.get(key, ""))
+                    if bullets:
+                        items = "".join(
+                            f"<li style='margin-bottom:4px;line-height:1.4;'>{html.escape(b)}</li>"
+                            for b in bullets
+                        )
+                        content = f"<ul style='margin:0;padding-left:17px;'>{items}</ul>"
+                    else:
+                        content = "<span style='color:#94a3b8;'>—</span>"
+                tds.append(
+                    f"<td style='padding:11px 13px;background:#ffffff;border:1px solid #cbd5e1;vertical-align:top;font-size:13.5px;color:#0f172a;'>{content}</td>"
+                )
+            body_rows.append("<tr>" + "".join(tds) + "</tr>")
+
+        return f"""
+        <div style="overflow-x:auto;border-radius:10px;border:1px solid #cbd5e1;">
+          <table style="border-collapse:collapse;width:100%;font-family:'Segoe UI',Arial,sans-serif;">
+            <thead>
+              <tr>
+                <th style="padding:11px 13px;background:#0f172a;color:#ffffff;border:1px solid #cbd5e1;text-align:left;">Category</th>
+                {th_cells}
+              </tr>
+            </thead>
+            <tbody>{''.join(body_rows)}</tbody>
+          </table>
+        </div>
+        """
+
+    ui_style = """
+    <style>
+      .cs-matrix-wrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        border-radius: 12px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: var(--background-color, transparent);
+        box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+        margin: 0.4rem 0 0.9rem 0;
+      }
+      .cs-matrix-table {
+        border-collapse: collapse;
+        width: 100%;
+        min-width: 640px;
+        font-family: inherit;
+        color: var(--text-color, inherit);
+      }
+      .cs-matrix-table th {
+        padding: 12px 14px;
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+        color: #f8fafc;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.3);
+        border-right: 1px solid rgba(148, 163, 184, 0.2);
+        text-align: left;
+        font-size: 0.88rem;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .cs-matrix-table th:first-child {
+        position: sticky;
+        left: 0;
+        z-index: 2;
+        background: #0f172a;
+      }
+      .cs-cat-cell {
+        padding: 12px 14px;
+        font-weight: 700;
+        font-size: 0.86rem;
+        min-width: 175px;
+        max-width: 210px;
+        background: var(--secondary-background-color, rgba(148, 163, 184, 0.12));
+        color: var(--text-color, inherit);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+        border-right: 1px solid rgba(148, 163, 184, 0.25);
+        position: sticky;
+        left: 0;
+        z-index: 1;
+      }
+      .cs-cat-priorities { border-left: 4px solid #3b82f6; }
+      .cs-cat-sessions { border-left: 4px solid #10b981; }
+      .cs-cat-contributions { border-left: 4px solid #f59e0b; }
+      .cs-cat-nextplan { border-left: 4px solid #ec4899; }
+      .cs-val-cell {
+        padding: 11px 14px;
+        vertical-align: top;
+        font-size: 0.86rem;
+        line-height: 1.45;
+        min-width: 185px;
+        background: var(--background-color, transparent);
+        color: var(--text-color, inherit);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        border-right: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      .cs-val-cell ul {
+        margin: 0;
+        padding-left: 1.05rem;
+      }
+      .cs-val-cell li {
+        margin-bottom: 4px;
+      }
+      .cs-muted {
+        opacity: 0.48;
+        font-style: italic;
+      }
+      .cs-leave-tag {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.18);
+        color: #f59e0b;
+        border: 1px solid rgba(245, 158, 11, 0.42);
+        font-weight: 700;
+        font-size: 0.76rem;
+        letter-spacing: 0.02em;
+      }
+      @media (max-width: 768px) {
+        .cs-matrix-table th, .cs-cat-cell, .cs-val-cell {
+          padding: 9px 10px;
+          font-size: 0.81rem;
+        }
+        .cs-cat-cell {
+          min-width: 132px;
+        }
+        .cs-val-cell {
+          min-width: 160px;
+        }
+      }
+    </style>
+    """
+    th_cells = "".join(f"<th>{html.escape(m)}</th>" for m in team_names)
     body_rows = []
-    for key, label, bg in SECTIONS:
-        tds = [
-            f"<td style='padding:11px 13px;background:{bg};font-weight:700;color:#1e293b;border:1px solid #cbd5e1;min-width:185px;'>{html.escape(label)}</td>"
-        ]
+    for key, label, _, accent_slug in SECTIONS:
+        tds = [f"<td class='cs-cat-cell cs-cat-{accent_slug}'>{html.escape(label)}</td>"]
         for m in team_names:
             entry = updates_by_member.get(m)
             if not entry:
-                content = "<span style='color:#94a3b8;font-style:italic;'>Pending</span>"
+                content = "<span class='cs-muted'>Pending</span>"
             elif entry.get("is_leave"):
                 content = (
-                    "<span style='display:inline-block;padding:2px 8px;border-radius:99px;background:#fef3c7;color:#b45309;font-weight:700;font-size:12px;'>ON LEAVE</span>"
+                    "<span class='cs-leave-tag'>🏖️ ON LEAVE</span>"
                     if key == "priorities"
-                    else "<span style='color:#94a3b8;'>—</span>"
+                    else "<span class='cs-muted'>—</span>"
                 )
             else:
                 bullets = split_bullets(entry.get(key, ""))
                 if bullets:
-                    items = "".join(
-                        f"<li style='margin-bottom:4px;line-height:1.4;'>{html.escape(b)}</li>"
-                        for b in bullets
-                    )
-                    content = f"<ul style='margin:0;padding-left:17px;'>{items}</ul>"
+                    items = "".join(f"<li>{html.escape(b)}</li>" for b in bullets)
+                    content = f"<ul>{items}</ul>"
                 else:
-                    content = "<span style='color:#94a3b8;'>—</span>"
-            tds.append(
-                f"<td style='padding:11px 13px;background:#ffffff;border:1px solid #cbd5e1;vertical-align:top;font-size:13.5px;color:#0f172a;'>{content}</td>"
-            )
+                    content = "<span class='cs-muted'>—</span>"
+            tds.append(f"<td class='cs-val-cell'>{content}</td>")
         body_rows.append("<tr>" + "".join(tds) + "</tr>")
 
-    return f"""
-    <div style="overflow-x:auto;border-radius:10px;border:1px solid #cbd5e1;box-shadow:0 1px 3px rgba(15,23,42,0.06);">
-      <table style="border-collapse:collapse;width:100%;font-family:'Segoe UI',system-ui,sans-serif;">
-        <thead>
-          <tr>
-            <th style="padding:11px 13px;background:#0f172a;color:#ffffff;border:1px solid #cbd5e1;text-align:left;">Category</th>
-            {th_cells}
-          </tr>
-        </thead>
-        <tbody>
-          {''.join(body_rows)}
-        </tbody>
-      </table>
-    </div>
-    """
+    return (
+        f"{ui_style}"
+        f"<div class='cs-matrix-wrap'>"
+        f"<table class='cs-matrix-table'>"
+        f"<thead><tr><th>Category</th>{th_cells}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        f"</table></div>"
+    )
 
 
 def upload_png_for_gchat(
@@ -637,7 +843,7 @@ def dispatch_notifications(
                 <div style="font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;max-width:1250px;">
                   <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}{html.escape(rev_suffix)}</h2>
                   <p style="margin-top:0;color:#475569;font-size:14px;">{html.escape(lead_line)}</p>
-                  {build_matrix_html(team_names, updates_by_member)}
+                  {build_matrix_html(team_names, updates_by_member, for_email=True)}
                 </div>
                 """
                 msg.add_alternative(email_html, subtype="html")
