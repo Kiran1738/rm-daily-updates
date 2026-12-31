@@ -1,8 +1,8 @@
 """
 Snapshot Generator (PNG + Excel) and Google Chat Visual Snapshot / Email Dispatcher (V4).
-- Supports Revision Badges (`[Updated #2]`) when an Educator or RM edits their update later on the same day.
-- Supports "Google Chat Snapshot Only" mode as well as Email or Both.
-- Strictly isolates RM snapshots (to Associate Manager) from Educator snapshots (ONLY to respective RM).
+- Adds `[Updated #2]` revision badges when an Educator or RM updates an entry later on the same day.
+- Supports Google Chat Snapshot-Only mode as well as Email or Both.
+- Keeps RM snapshots routed to Associate Manager and Educator snapshots isolated to their respective RM.
 """
 
 from __future__ import annotations
@@ -91,7 +91,6 @@ def generate_snapshot_png(
     revision_number: int = 1,
     triggered_by: str = "",
 ) -> bytes:
-    """Renders a crisp PNG table snapshot, including an `[Updated #N]` tag on same-day revisions."""
     title_prefix, role_noun, _ = _team_labels(team_meta)
     rev_tag = f"  [Updated #{revision_number}]" if revision_number > 1 else ""
 
@@ -446,7 +445,6 @@ def build_gchat_card_payload(
             elif entry.get("is_leave"):
                 summary_lines.append(f"🏖️ <b>{html.escape(m)}</b>: <i>On Leave</i>")
             else:
-                # Pull first non-empty section items so summary works even if Priorities box wasn't used
                 items = (
                     split_bullets(entry.get("priorities", ""))
                     or split_bullets(entry.get("sessions", ""))
@@ -565,7 +563,6 @@ def dispatch_notifications(
     rev_suffix = f" [Updated #{revision_number}]" if revision_number > 1 else ""
     rev_file_tag = f"_rev{revision_number}" if revision_number > 1 else ""
 
-    # 1. Google Chat Snapshot Card Delivery
     if webhook_url:
         imgbb_key = (config.get("IMGBB_API_KEY") or "").strip()
         try:
@@ -611,7 +608,6 @@ def dispatch_notifications(
         except Exception as exc:
             errors.append(f"Google Chat webhook error: {exc}")
 
-    # 2. Optional Email Delivery
     smtp_user = (config.get("SMTP_USER") or "").strip()
     smtp_pass = (config.get("SMTP_PASSWORD") or "").strip()
     smtp_host = (config.get("SMTP_HOST") or "smtp.gmail.com").strip()
