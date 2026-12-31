@@ -1,11 +1,9 @@
 """
-Multi-Team Role-Based Database & Re-Trigger Engine (V4).
-Key V4 Capabilities:
-  1. Single Main Link Auth: Role-isolated PIN management for Associate Manager, RMs, and Educators.
-  2. Automatic Re-Trigger on Same-Day Edits: Once all active members of a team have submitted for
-     the day, any subsequent edit/update by a member on that day automatically triggers a fresh
-     updated snapshot (tracking revision_count: #1, #2, #3...).
-  3. Automatic schema migration from V1, V2, and V3 tables on both SQLite and Neon PostgreSQL.
+Multi-Team Role-Based Database & Re-Trigger Engine (V5).
+- Fixes Streamlit Cloud hot-reload cache mismatches via `SCHEMA_VERSION`.
+- Single Main Link Auth: Role-isolated PIN management for Associate Manager, RMs, and Educators.
+- Same-Day Edit Re-Trigger: Automatically dispatches updated snapshots (`#2`, `#3`...) on same-day edits.
+- Safe auto-migration across V1–V5 schemas for both SQLite and Neon PostgreSQL.
 """
 
 from __future__ import annotations
@@ -16,8 +14,8 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+SCHEMA_VERSION = "5.0"
 IST = ZoneInfo("Asia/Kolkata")
-
 RM_TEAM_ID = "rm_team"
 
 DEFAULT_RMS = [
@@ -36,6 +34,8 @@ def make_edu_team_id(rm_name: str) -> str:
 
 
 class DatabaseManager:
+    schema_version = SCHEMA_VERSION
+
     def __init__(self, db_url: str | None = None):
         raw = (db_url or "").strip()
         self.is_postgres = raw.startswith(("postgres://", "postgresql://"))
@@ -66,7 +66,7 @@ class DatabaseManager:
                 with conn:
                     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                         if write_lock:
-                            cur.execute("SELECT pg_advisory_xact_lock(948274);")
+                            cur.execute("SELECT pg_advisory_xact_lock(948275);")
                         yield cur
             finally:
                 conn.close()
@@ -172,13 +172,11 @@ class DatabaseManager:
                 """
             )
 
-            # V2/V3 -> V4 column upgrades
             if not self._column_exists(cur, "portal_members", "member_pin"):
                 cur.execute("ALTER TABLE portal_members ADD COLUMN member_pin TEXT NOT NULL DEFAULT '';")
             if not self._column_exists(cur, "portal_dispatch_log", "revision_count"):
                 cur.execute("ALTER TABLE portal_dispatch_log ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 1;")
 
-            # V1 -> V4 migration if portal_teams is empty
             cur.execute(f"SELECT team_id FROM portal_teams WHERE team_id = {p};", (RM_TEAM_ID,))
             if not cur.fetchone():
                 cur.execute(
@@ -259,7 +257,6 @@ class DatabaseManager:
                             ),
                         )
 
-            # Ensure every RM has an Educator Team and sync legacy team_pin -> member_pin
             cur.execute(
                 f"SELECT member_name, member_pin FROM portal_members WHERE team_id = {p} ORDER BY display_order ASC;",
                 (RM_TEAM_ID,),
@@ -505,12 +502,6 @@ class DatabaseManager:
         contributions: str,
         next_plan: str,
     ) -> tuple[bool, int, int, int, bool]:
-        """
-        Atomically saves a member's update and determines whether to trigger snapshot delivery:
-          - Initial trigger fires when all active members of `team_id` have submitted (Revision #1).
-          - Subsequent edits on the same day after `SENT` automatically re-trigger (Revision #2, #3...).
-        Returns: (should_dispatch, completed_active, total_active, revision_number, data_changed)
-        """
         p = self.ph
         d_str = target_date.isoformat()
         now_str = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
