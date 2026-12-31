@@ -2,7 +2,7 @@
 RM & Educator Daily Update Portal (V2 — Multi-Team Hierarchy)
 - Core RM Portal: RMs submit updates -> automated snapshot sent to Associate Manager.
 - Per-RM Educator Portals: Educators under each RM submit updates -> automated snapshot sent
-  STRICTLY to their respective RM (isolated from Associate Manager and other RMs).
+  STRICTLY to their respective RM (never to Associate Manager or other RMs).
 """
 
 from __future__ import annotations
@@ -48,6 +48,9 @@ def get_notification_config() -> dict:
         "MANAGER_EMAIL",
         "CC_EMAILS",
         "GCHAT_WEBHOOK_URL",
+        "GCHAT_ONLY",
+        "IMGBB_API_KEY",
+        "IMGBB_EXPIRATION_SECONDS",
         "APP_URL",
     ]
     return {k: get_secret(k) for k in keys}
@@ -149,6 +152,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ---------------------------------------------------------------------------
+# WORKSPACE / TEAM RESOLUTION & LOCKED EDUCATOR LINKS
+# ---------------------------------------------------------------------------
 all_teams = db.list_teams()
 team_by_id = {t["team_id"]: t for t in all_teams}
 
@@ -160,6 +166,7 @@ is_locked_view = st.query_params.get("lock", "0") == "1"
 today_ist = datetime.now(IST).date()
 
 if is_locked_view and qp_team != RM_TEAM_ID:
+    # Locked Educator URL (?team=edu_devi&lock=1): hides switcher so Educators only see their RM's team!
     current_team_id = qp_team
     hdr_col, date_col = st.columns([3.6, 1.1])
     with date_col:
@@ -204,7 +211,11 @@ current_team = team_by_id[current_team_id]
 is_rm_board = current_team["team_type"] == "RM"
 role_singular = "RM" if is_rm_board else "Educator"
 role_plural = "RMs" if is_rm_board else "Educators"
-recipient_label = "Associate Manager" if is_rm_board else f"RM {current_team['owner_rm']}"
+recipient_label = (
+    "Associate Manager"
+    if is_rm_board
+    else f"RM {current_team['owner_rm']}"
+)
 
 active_roster = [m["member_name"] for m in db.get_team_roster(current_team_id, active_only=True)]
 updates_today = db.get_updates_for_date(current_team_id, selected_date)
@@ -236,6 +247,7 @@ with hdr_col:
         unsafe_allow_html=True,
     )
 
+# Alert if an RM hasn't configured their own email on their Educator workspace yet
 if not is_rm_board and not current_team["recipient_email"].strip() and not current_team["webhook_url"].strip():
     st.warning(
         f"⚙️ **Setup Needed for {current_team['owner_rm']}:** Open the **⚙️ {current_team['owner_rm']}'s Team Controls** tab "
@@ -286,12 +298,14 @@ controls_tab_label = (
 tab_submit, tab_board, tab_admin = st.tabs(
     [
         "✍️ Submit My Update",
-        "📊 Team Board & Snapshot",
+        f"📊 Team Board & Snapshot",
         controls_tab_label,
     ]
 )
 
+# ---------------------------------------------------------------------------
 # TAB 1: SUBMIT DAILY UPDATE
+# ---------------------------------------------------------------------------
 with tab_submit:
     if not active_roster:
         st.info(
@@ -299,6 +313,7 @@ with tab_submit:
             f"Open **{controls_tab_label}** to add {role_plural} to this roster."
         )
     else:
+        # Backward-compatible with both `?rm=Devi` and `?member=Abhiram`
         qp_member = st.query_params.get("member") or (
             st.query_params.get("rm", "") if is_rm_board else ""
         )
@@ -444,7 +459,9 @@ with tab_submit:
                     st.toast(f"✅ Saved update for {selected_member} ({done_cnt}/{total_cnt} completed).")
                 st.rerun()
 
+# ---------------------------------------------------------------------------
 # TAB 2: TEAM BOARD & SNAPSHOT DOWNLOAD
+# ---------------------------------------------------------------------------
 with tab_board:
     st.subheader(f"📊 {current_team['team_name']} Matrix — {selected_date.strftime('%d %b %Y')}")
 
@@ -473,7 +490,7 @@ with tab_board:
     with dl_col3:
         st.caption(
             f"🔒 **Privacy & Routing:** Automatic snapshots for this board go **only to {recipient_label}** "
-            f"{'(Associate Manager)' if is_rm_board else '(isolated from Associate Manager and other RMs)'}."
+            f"{'(Associate Manager)' if is_rm_board else '(never to Associate Manager or other RMs)'}."
         )
 
     st.markdown(build_matrix_html(active_roster, updates_today), unsafe_allow_html=True)
@@ -482,26 +499,30 @@ with tab_board:
         with st.expander("🖼️ Preview Generated PNG Snapshot Image", expanded=False):
             st.image(png_bytes, use_container_width=True)
 
-# TAB 3: SCOPED CONTROLS
+# ---------------------------------------------------------------------------
+# TAB 3: SCOPED CONTROLS (Associate Manager for RM Team | Each RM for Their Educators)
+# ---------------------------------------------------------------------------
 with tab_admin:
     master_pin = get_secret("MANAGER_PIN", "1234")
     team_pin = current_team["team_pin"].strip()
+
+    # First-time onboarding for an RM's Educator workspace (before RM sets their own PIN)
     needs_first_setup = (not is_rm_board) and (not team_pin)
 
     if needs_first_setup:
         st.subheader(f"🚀 First-Time Setup for {current_team['owner_rm']}'s Educator Portal")
         st.info(
-            f"Welcome **{current_team['owner_rm']}**! Set your email address and create a personal 4-digit RM PIN below. "
-            f"Once saved, your Educators' daily snapshot emails **only you**, and your PIN protects your Educator roster."
+            f"Welcome **{current_team['owner_rm']}**! Paste your private **Google Chat Space Webhook URL** below "
+            f"(leave Email blank so snapshots arrive in Google Chat ONLY without inbox clutter) and create your 4-digit RM PIN."
         )
         with st.form(f"first_setup_{current_team_id}"):
-            init_email = st.text_input(
-                f"{current_team['owner_rm']}'s Email Address (Recipient for Educator Snapshots) *",
-                placeholder="e.g., devi@cognospace.in",
-            )
             init_webhook = st.text_input(
-                "Optional: Personal Google Chat Webhook URL (leave blank for Email only)",
-                placeholder="https://chat.googleapis.com/...",
+                f"{current_team['owner_rm']}'s Google Chat Webhook URL (Recommended — Direct GChat Snapshot)",
+                placeholder="https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=...",
+            )
+            init_email = st.text_input(
+                "Optional: Email Address (Leave BLANK for Google Chat Snapshot Only)",
+                placeholder="Leave blank to skip emails, or enter e.g. devi@cognospace.in",
             )
             init_pin = st.text_input(
                 f"Create a 4-Digit PIN for {current_team['owner_rm']} *",
@@ -510,8 +531,10 @@ with tab_admin:
             )
             save_init = st.form_submit_button("✅ Activate My Educator Workspace", type="primary")
         if save_init:
-            if not init_email.strip() or "@" not in init_email:
-                st.error("Please enter a valid email address so your Educators' snapshot can reach you.")
+            if not init_webhook.strip() and not init_email.strip():
+                st.error("Please enter either a Google Chat Webhook URL (recommended) or an Email Address.")
+            elif init_email.strip() and "@" not in init_email:
+                st.error("Please enter a valid email address (or leave Email blank to use Google Chat only).")
             elif len(init_pin.strip()) < 4:
                 st.error("Please choose a PIN of at least 4 characters.")
             else:
@@ -551,18 +574,18 @@ with tab_admin:
             m_col1, m_col2 = st.columns(2)
 
             with m_col1:
-                st.markdown("#### 📨 Delivery Settings & Manual Trigger")
+                st.markdown(f"#### 📨 Delivery Settings & Manual Trigger")
                 if not is_rm_board:
-                    with st.expander(f"✏️ Edit {current_team['owner_rm']}'s Email / Webhook / PIN", expanded=False):
-                        new_email = st.text_input(
-                            "RM Recipient Email",
-                            value=current_team["recipient_email"],
-                            key=f"cfg_mail_{current_team_id}",
-                        )
+                    with st.expander(f"✏️ Edit {current_team['owner_rm']}'s Google Chat Webhook / Email / PIN", expanded=False):
                         new_wh = st.text_input(
-                            "Optional Google Chat Webhook",
+                            "Google Chat Webhook URL (Recommended — Direct Snapshot in GChat)",
                             value=current_team["webhook_url"],
                             key=f"cfg_wh_{current_team_id}",
+                        )
+                        new_email = st.text_input(
+                            "Optional Email (Leave blank for Google Chat Only)",
+                            value=current_team["recipient_email"],
+                            key=f"cfg_mail_{current_team_id}",
                         )
                         new_pin = st.text_input(
                             "Change RM PIN (leave blank to keep current PIN)",
@@ -573,13 +596,16 @@ with tab_admin:
                             db.update_team_settings(current_team_id, new_email, new_wh, new_pin or None)
                             st.success("Updated delivery settings!")
                             st.rerun()
+                    gchat_status = "Connected ✅" if current_team["webhook_url"].strip() else "Not set"
+                    mail_status = current_team["recipient_email"].strip() or "Off (GChat Only)"
                     st.caption(
-                        f"**Current Recipient:** `{current_team['recipient_email'] or 'Not set'}` "
-                        f"(Isolated — Associate Manager & other RMs are excluded)"
+                        f"**Google Chat:** `{gchat_status}` &nbsp;|&nbsp; **Email:** `{mail_status}` (Isolated strictly to {current_team['owner_rm']})"
                     )
                 else:
-                    mgr_mail = current_team["recipient_email"] or get_secret("MANAGER_EMAIL", "Not configured")
-                    st.caption(f"**Associate Manager Recipient:** `{mgr_mail}`")
+                    gchat_ok = "Connected ✅" if (current_team["webhook_url"] or get_secret("GCHAT_WEBHOOK_URL")).strip() else "Not set"
+                    gchat_only = get_secret("GCHAT_ONLY", "").lower() in ("true", "1", "yes")
+                    mgr_mail = "Off (GChat-Only Mode)" if gchat_only else (current_team["recipient_email"] or get_secret("MANAGER_EMAIL") or "Off (GChat-Only Mode)")
+                    st.caption(f"**Associate Manager GChat:** `{gchat_ok}` &nbsp;|&nbsp; **Email:** `{mgr_mail}`")
 
                 if st.button(
                     f"🚀 Send / Resend Snapshot to {recipient_label} Now",
@@ -673,35 +699,43 @@ with tab_admin:
                     else:
                         st.warning("Please enter a unique, non-empty name.")
 
+            # Associate Manager Overview of all RMs' Educator Teams
             if is_rm_board:
                 st.divider()
-                with st.expander("🗂️ Admin Directory: Configure RM Emails & PINs for Educator Portals"):
+                with st.expander("🗂️ Admin Directory: Configure RM Google Chat Webhooks, Emails & PINs"):
                     st.caption(
-                        "Each RM can set their own email & PIN in their Educator tab, or you can pre-configure/reset them here."
+                        "Paste each RM's private Google Chat Space Webhook URL (leave Email blank for GChat-Only mode)."
                     )
                     for t in db.list_teams(include_inactive_rm_teams=True):
                         if t["team_type"] != "EDUCATOR":
                             continue
-                        c1, c2, c3, c4 = st.columns([1.2, 2.0, 1.2, 1.0])
+                        c1, c2, c3, c4, c5 = st.columns([1.0, 2.2, 1.5, 1.0, 0.8])
                         c1.markdown(f"**{t['owner_rm']}**")
-                        em_val = c2.text_input(
-                            "Email",
+                        wh_val = c2.text_input(
+                            "GChat Webhook",
+                            value=t["webhook_url"],
+                            key=f"adm_wh_{t['team_id']}",
+                            label_visibility="collapsed",
+                            placeholder="https://chat.googleapis.com/v1/spaces/...",
+                        )
+                        em_val = c3.text_input(
+                            "Optional Email",
                             value=t["recipient_email"],
                             key=f"adm_em_{t['team_id']}",
                             label_visibility="collapsed",
-                            placeholder=f"{t['owner_rm'].lower().split()[0]}@cognospace.in",
+                            placeholder="Email (blank = GChat only)",
                         )
-                        pin_val = c3.text_input(
+                        pin_val = c4.text_input(
                             "PIN",
                             value="",
                             type="password",
                             key=f"adm_pin_{t['team_id']}",
                             label_visibility="collapsed",
-                            placeholder="Set/Reset PIN" if t["team_pin"] else "No PIN yet",
+                            placeholder="Reset PIN" if t["team_pin"] else "Set PIN",
                         )
-                        if c4.button("Save", key=f"adm_btn_{t['team_id']}", use_container_width=True):
+                        if c5.button("Save", key=f"adm_btn_{t['team_id']}", use_container_width=True):
                             db.update_team_settings(
-                                t["team_id"], em_val, t["webhook_url"], pin_val or None
+                                t["team_id"], em_val, wh_val, pin_val or None
                             )
                             st.success(f"Saved settings for {t['owner_rm']}!")
                             st.rerun()
