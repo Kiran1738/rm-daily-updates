@@ -1,20 +1,30 @@
 """
-Daily Update Portal (V4 — Single Main Link & Role-Isolated Access)
-1. ONE single link for everyone (Associate Manager, RMs, and Educators) — no separate URLs needed.
-2. Educators see ONLY their own daily update form (no access to other tabs, RM updates, or other RMs' educators).
-3. All 4 update boxes are normal text boxes (nothing marked mandatory or optional) with tailored `e.g.` examples.
-4. Same-day edits after team completion automatically re-trigger an updated snapshot (`[Updated #2]`, `#3`...).
+CognoSpace Daily Update Portal (V5 — Interactive Brand UI, Theme/Device Adaptive & Self-Healing Cache)
+Key Highlights:
+  1. Cache Self-Healing: Prevents Streamlit Cloud hot-reload `AttributeError` mismatches.
+  2. Interactive JS Canvas Hero + CognoSpace Logo: Mouse/touch-reactive orbital constellation & live IST clock,
+     auto-detecting Streamlit Light/Dark theme changes in real time (supports custom logo.png or LOGO_URL).
+  3. Theme & Device Adaptation: Uses Streamlit CSS variables, translucent adaptive surfaces, and mobile/tablet
+     media queries so cards, pills, forms, and tables render cleanly in Dark/Light mode across screen sizes.
+  4. Single Main Link + Role-Scoped Views + Normal `e.g.` Text Boxes + Same-Day Edit Re-Trigger (`#2`, `#3`...).
 """
 
 from __future__ import annotations
 
+import base64
+import importlib
+import json
+import os
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+import streamlit.components.v1 as components
 
-from database import RM_TEAM_ID, DatabaseManager, make_edu_team_id
+import database as db_module
+from database import RM_TEAM_ID, SCHEMA_VERSION, DatabaseManager, make_edu_team_id
 from exporter import (
+    LOGO_CANDIDATES,
     build_matrix_html,
     dispatch_notifications,
     generate_excel_bytes,
@@ -24,8 +34,8 @@ from exporter import (
 IST = ZoneInfo("Asia/Kolkata")
 
 st.set_page_config(
-    page_title="Daily Update Portal",
-    page_icon="📋",
+    page_title="CognoSpace • Daily Update Portal",
+    page_icon="🚀",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -57,60 +67,186 @@ def get_notification_config() -> dict:
 
 
 @st.cache_resource
+def _create_cached_db(db_url: str, schema_ver: str) -> DatabaseManager:
+    return DatabaseManager(db_url)
+
+
 def get_db() -> DatabaseManager:
-    return DatabaseManager(get_secret("DATABASE_URL", "rm_updates.db"))
+    """
+    Self-healing DB loader: if Streamlit Cloud hot-reloads `app.py` while an older
+    `DatabaseManager` instance is cached in memory, clears cache and reloads `database.py`.
+    """
+    db_url = get_secret("DATABASE_URL", "rm_updates.db")
+    instance = _create_cached_db(db_url, SCHEMA_VERSION)
+    required_methods = ("get_member_record", "set_member_pin", "save_update_and_check_trigger")
+    if not all(hasattr(instance, m) for m in required_methods):
+        st.cache_resource.clear()
+        importlib.reload(db_module)
+        return db_module.DatabaseManager(db_url)
+    return instance
 
 
 db = get_db()
 
+# Keep everyone on the single clean main link
 if st.query_params:
     st.query_params.clear()
 
+
+def resolve_logo_src() -> str:
+    """
+    Returns an HTTPS URL or base64 data URI if a custom CognoSpace logo is provided via:
+      1. `LOGO_URL` in Streamlit Secrets, OR
+      2. `cognospace_logo.png` / `logo.png` / `assets/logo.png` in the repository.
+    Returns empty string to use the built-in animated CognoSpace orbital SVG mark.
+    """
+    secret_logo = get_secret("LOGO_URL", "").strip()
+    if secret_logo.startswith(("http://", "https://", "data:image/")):
+        return secret_logo
+
+    ext_mime = {
+        ".png": "image/png",
+        ".svg": "image/svg+xml",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    candidates = list(LOGO_CANDIDATES) + [
+        "cognospace_logo.svg",
+        "logo.svg",
+        "assets/cognospace_logo.svg",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                ext = os.path.splitext(path)[1].lower()
+                mime = ext_mime.get(ext, "image/png")
+                with open(path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                return f"data:{mime};base64,{b64}"
+            except Exception:
+                continue
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# GLOBAL THEME-ADAPTIVE & DEVICE-RESPONSIVE CSS
+# ---------------------------------------------------------------------------
 st.markdown(
     """
     <style>
+      /* Prevent top clipping under Streamlit's header bar across devices */
       .block-container {
-        padding-top: 1.4rem;
-        padding-bottom: 2.5rem;
-        max-width: 1240px;
+        padding-top: 2.9rem !important;
+        padding-bottom: 2.6rem !important;
+        padding-left: 1.25rem !important;
+        padding-right: 1.25rem !important;
+        max-width: 1220px !important;
       }
-      .login-shell {
-        background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
-        color: #ffffff;
-        padding: 1.6rem 1.8rem;
+
+      /* Adaptive card surface for both Light & Dark themes */
+      div[data-testid="stForm"] {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.26);
         border-radius: 16px;
-        margin-bottom: 1.2rem;
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+        padding: 1.2rem 1.25rem !important;
+        box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
       }
-      .hero-card {
+
+      /* Touch-friendly inputs & buttons across mobile, tablet, desktop */
+      div[data-testid="stButton"] > button,
+      div[data-testid="stFormSubmitButton"] > button,
+      div[data-testid="stDownloadButton"] > button {
+        min-height: 2.75rem;
+        border-radius: 11px;
+        font-weight: 600;
+        transition: transform 0.14s ease, box-shadow 0.14s ease;
+      }
+      div[data-testid="stButton"] > button:hover,
+      div[data-testid="stFormSubmitButton"] > button:hover,
+      div[data-testid="stDownloadButton"] > button:hover {
+        transform: translateY(-1px);
+      }
+
+      div[data-testid="stTextArea"] textarea {
+        border-radius: 11px !important;
+        font-size: 0.93rem !important;
+        line-height: 1.45 !important;
+      }
+
+      div[role="radiogroup"] {
+        gap: 0.55rem !important;
+        flex-wrap: wrap !important;
+      }
+
+      /* Smooth horizontal scrolling tabs on mobile phones */
+      div[data-baseweb="tab-list"] {
+        gap: 0.35rem;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+      }
+      div[data-baseweb="tab-list"]::-webkit-scrollbar {
+        display: none;
+      }
+
+      /* Theme-adaptive workspace header banner */
+      .cs-workspace-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        padding: 1rem 1.3rem;
+        border-radius: 16px;
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-left: 5px solid #3b82f6;
+        box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+        margin-bottom: 0.75rem;
+      }
+      .cs-workspace-edu {
+        border-left-color: #06b6d4;
+      }
+      .cs-ws-left {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+      }
+      .cs-ws-badge {
+        width: 40px;
+        height: 40px;
+        border-radius: 11px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: linear-gradient(135deg, #2563eb, #06b6d4);
         color: #ffffff;
-        padding: 1.25rem 1.55rem;
-        border-radius: 14px;
-        margin-bottom: 0.9rem;
-        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+        font-size: 1.2rem;
+        flex-shrink: 0;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
       }
-      .hero-rm {
-        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-      }
-      .hero-edu {
-        background: linear-gradient(135deg, #1e3a8a 0%, #1d4ed8 100%);
-      }
-      .hero-title {
-        font-size: 1.45rem;
+      .cs-ws-title {
+        font-size: 1.22rem;
         font-weight: 700;
         margin: 0;
-        letter-spacing: -0.01em;
+        color: var(--text-color);
+        line-height: 1.25;
       }
-      .hero-sub {
-        color: #dbeafe;
-        font-size: 0.92rem;
-        margin-top: 0.25rem;
+      .cs-ws-sub {
+        font-size: 0.86rem;
+        margin: 2px 0 0 0;
+        color: var(--text-color);
+        opacity: 0.76;
       }
+
+      /* Theme-adaptive live completion pills */
       .pill-wrap {
         display: flex;
         flex-wrap: wrap;
         gap: 8px;
-        margin: 0.65rem 0 0.5rem 0;
+        margin: 0.55rem 0 0.55rem 0;
       }
       .rm-pill {
         display: inline-flex;
@@ -118,51 +254,522 @@ st.markdown(
         gap: 6px;
         padding: 5px 13px;
         border-radius: 999px;
-        font-size: 0.84rem;
+        font-size: 0.83rem;
         font-weight: 600;
+        color: var(--text-color);
       }
       .pill-done {
-        background: #dcfce7;
-        color: #166534;
-        border: 1px solid #86efac;
+        background: rgba(16, 185, 129, 0.16);
+        border: 1px solid rgba(16, 185, 129, 0.45);
       }
       .pill-leave {
-        background: #fef3c7;
-        color: #92400e;
-        border: 1px solid #fcd34d;
+        background: rgba(245, 158, 11, 0.17);
+        border: 1px solid rgba(245, 158, 11, 0.48);
       }
       .pill-pending {
-        background: #f1f5f9;
-        color: #475569;
-        border: 1px solid #cbd5e1;
+        background: rgba(148, 163, 184, 0.15);
+        border: 1px solid rgba(148, 163, 184, 0.36);
+        opacity: 0.88;
       }
+
+      /* Theme-adaptive status banners */
       .status-banner {
-        padding: 0.7rem 1rem;
-        border-radius: 10px;
-        font-size: 0.9rem;
+        padding: 0.75rem 1rem;
+        border-radius: 12px;
+        font-size: 0.88rem;
         font-weight: 500;
-        margin-bottom: 1rem;
+        line-height: 1.45;
+        margin-bottom: 0.95rem;
+        color: var(--text-color);
       }
       .banner-sent {
-        background: #ecfdf5;
-        color: #065f46;
-        border: 1px solid #6ee7b7;
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(16, 185, 129, 0.42);
       }
       .banner-wait {
-        background: #eff6ff;
-        color: #1e40af;
-        border: 1px solid #bfdbfe;
+        background: rgba(59, 130, 246, 0.13);
+        border: 1px solid rgba(59, 130, 246, 0.38);
       }
       .banner-warn {
-        background: #fffbeb;
-        color: #92400e;
-        border: 1px solid #fde68a;
+        background: rgba(245, 158, 11, 0.15);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+      }
+
+      /* Mobile & Tablet Responsive Breakpoints */
+      @media (max-width: 768px) {
+        .block-container {
+          padding-top: 2.4rem !important;
+          padding-left: 0.8rem !important;
+          padding-right: 0.8rem !important;
+        }
+        div[data-testid="stForm"] {
+          padding: 0.95rem 0.9rem !important;
+          border-radius: 14px;
+        }
+        .cs-workspace-bar {
+          padding: 0.85rem 1rem;
+        }
+        .cs-ws-title {
+          font-size: 1.06rem;
+        }
+        .cs-ws-sub {
+          font-size: 0.8rem;
+        }
+        .rm-pill {
+          font-size: 0.78rem;
+          padding: 4px 10px;
+        }
       }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+
+# ---------------------------------------------------------------------------
+# INTERACTIVE JAVASCRIPT HERO BANNER + COGNOSPACE LOGO (THEME & DEVICE ADAPTIVE)
+# ---------------------------------------------------------------------------
+def render_interactive_cognospace_hero(active_rm_count: int, today_label: str) -> None:
+    """
+    Renders an interactive HTML5 Canvas STEM/Orbital Constellation hero with CognoSpace branding.
+    - Move cursor or touch/drag on mobile to interact with orbital robotics/school nodes.
+    - Tap/click anywhere on the banner to emit a telemetry pulse ripple.
+    - Automatically syncs with Streamlit's Dark or Light theme in real time.
+    """
+    logo_src_json = json.dumps(resolve_logo_src())
+    today_json = json.dumps(today_label)
+
+    hero_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <style>
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        html, body {{
+          width: 100%;
+          height: 100%;
+          overflow: hidden;
+          background: transparent;
+          font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        }}
+        .hero-root {{
+          position: relative;
+          width: 100%;
+          height: 204px;
+          border-radius: 18px;
+          overflow: hidden;
+          transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
+          cursor: crosshair;
+          user-select: none;
+        }}
+        .hero-root.dark {{
+          background: radial-gradient(circle at 18% 20%, rgba(37, 99, 235, 0.28), transparent 55%),
+                      radial-gradient(circle at 85% 80%, rgba(6, 182, 212, 0.22), transparent 55%),
+                      linear-gradient(135deg, #0b1120 0%, #111827 55%, #0f172a 100%);
+          border: 1px solid rgba(56, 189, 248, 0.28);
+          box-shadow: 0 10px 28px rgba(2, 6, 23, 0.45);
+          color: #f8fafc;
+        }}
+        .hero-root.light {{
+          background: radial-gradient(circle at 18% 20%, rgba(37, 99, 235, 0.13), transparent 55%),
+                      radial-gradient(circle at 85% 80%, rgba(6, 182, 212, 0.14), transparent 55%),
+                      linear-gradient(135deg, #f8fafc 0%, #eff6ff 55%, #ecfeff 100%);
+          border: 1px solid rgba(37, 99, 235, 0.22);
+          box-shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+          color: #0f172a;
+        }}
+        canvas {{
+          position: absolute;
+          inset: 0;
+          width: 100%;
+          height: 100%;
+          z-index: 1;
+        }}
+        .hero-content {{
+          position: relative;
+          z-index: 2;
+          height: 100%;
+          padding: 20px 26px;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          pointer-events: none;
+        }}
+        .top-row {{
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+        }}
+        .brand-wrap {{
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+        }}
+        .custom-logo {{
+          max-height: 44px;
+          max-width: 185px;
+          object-fit: contain;
+          filter: drop-shadow(0 2px 8px rgba(0,0,0,0.18));
+        }}
+        .orbit-svg {{
+          width: 44px;
+          height: 44px;
+          flex-shrink: 0;
+        }}
+        .orbit-ring {{
+          transform-origin: 22px 22px;
+          animation: spinOrbit 11s linear infinite;
+        }}
+        @keyframes spinOrbit {{
+          from {{ transform: rotate(0deg); }}
+          to {{ transform: rotate(360deg); }}
+        }}
+        .brand-name {{
+          font-size: 1.18rem;
+          font-weight: 800;
+          letter-spacing: 0.07em;
+          text-transform: uppercase;
+          background: linear-gradient(90deg, #38bdf8, #3b82f6, #06b6d4);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+        }}
+        .light .brand-name {{
+          background: linear-gradient(90deg, #1d4ed8, #2563eb, #0891b2);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+        }}
+        .brand-tag {{
+          font-size: 0.72rem;
+          font-weight: 600;
+          letter-spacing: 0.05em;
+          opacity: 0.72;
+          display: block;
+          margin-top: 1px;
+        }}
+        .live-pill {{
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+          padding: 6px 13px;
+          border-radius: 999px;
+          font-size: 0.78rem;
+          font-weight: 600;
+          backdrop-filter: blur(8px);
+        }}
+        .dark .live-pill {{
+          background: rgba(15, 23, 42, 0.68);
+          border: 1px solid rgba(56, 189, 248, 0.32);
+          color: #e2e8f0;
+        }}
+        .light .live-pill {{
+          background: rgba(255, 255, 255, 0.78);
+          border: 1px solid rgba(37, 99, 235, 0.24);
+          color: #1e293b;
+        }}
+        .pulse-dot {{
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: #10b981;
+          box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+          animation: pulse 2s infinite;
+        }}
+        @keyframes pulse {{
+          0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }}
+          70% {{ box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }}
+          100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
+        }}
+        .headline-wrap h1 {{
+          font-size: 1.48rem;
+          font-weight: 800;
+          letter-spacing: -0.015em;
+          line-height: 1.22;
+        }}
+        .headline-wrap p {{
+          font-size: 0.88rem;
+          opacity: 0.82;
+          margin-top: 5px;
+          line-height: 1.38;
+        }}
+        .meta-strip {{
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          font-size: 0.77rem;
+          opacity: 0.78;
+          font-weight: 500;
+        }}
+        @media (max-width: 600px) {{
+          .hero-root {{ height: 214px; border-radius: 14px; }}
+          .hero-content {{ padding: 15px 16px; }}
+          .headline-wrap h1 {{ font-size: 1.18rem; }}
+          .headline-wrap p {{ font-size: 0.8rem; }}
+          .live-pill {{ font-size: 0.72rem; padding: 4px 10px; }}
+          .hint-txt {{ display: none; }}
+        }}
+      </style>
+    </head>
+    <body>
+      <div id="heroRoot" class="hero-root dark">
+        <canvas id="constellationCanvas"></canvas>
+        <div class="hero-content">
+          <div class="top-row">
+            <div class="brand-wrap" id="brandContainer"></div>
+            <div class="live-pill">
+              <span class="pulse-dot"></span>
+              <span id="clockTxt">IST</span>
+            </div>
+          </div>
+
+          <div class="headline-wrap">
+            <h1 id="greetingTitle">Daily Update Portal</h1>
+            <p>Unified STEM Educator, RM &amp; Associate Manager sync — instant Google Chat snapshots.</p>
+          </div>
+
+          <div class="meta-strip">
+            <span>📅 <strong id="dateLabel"></strong> &nbsp;•&nbsp; 👥 <strong>{active_rm_count} Active RM Teams</strong></span>
+            <span class="hint-txt">✨ Move cursor or tap to interact</span>
+          </div>
+        </div>
+      </div>
+
+      <script>
+        (function() {{
+          const LOGO_SRC = {logo_src_json};
+          const TODAY_STR = {today_json};
+          document.getElementById("dateLabel").textContent = TODAY_STR;
+
+          // 1. Render Custom Logo OR Animated CognoSpace Orbital Vector Mark
+          const brandEl = document.getElementById("brandContainer");
+          if (LOGO_SRC) {{
+            const img = document.createElement("img");
+            img.src = LOGO_SRC;
+            img.alt = "CognoSpace";
+            img.className = "custom-logo";
+            brandEl.appendChild(img);
+          }} else {{
+            brandEl.innerHTML = `
+              <svg class="orbit-svg" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="22" cy="22" r="19" stroke="rgba(56,189,248,0.28)" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <g class="orbit-ring">
+                  <ellipse cx="22" cy="22" rx="17" ry="7.5" transform="rotate(-24 22 22)" stroke="#38bdf8" stroke-width="2"/>
+                  <circle cx="37" cy="16" r="3" fill="#f59e0b"/>
+                </g>
+                <circle cx="22" cy="22" r="7.5" fill="url(#csCoreGrad)"/>
+                <defs>
+                  <linearGradient id="csCoreGrad" x1="14" y1="14" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#38bdf8"/>
+                    <stop offset="1" stop-color="#2563eb"/>
+                  </linearGradient>
+                </defs>
+              </svg>
+              <div>
+                <span class="brand-name">COGNOSPACE</span>
+                <span class="brand-tag">STEM • ROBOTICS • INNOVATION</span>
+              </div>
+            `;
+          }}
+
+          // 2. Live IST Greeting & Digital Clock
+          function updateClock() {{
+            try {{
+              const now = new Date();
+              const istTime = new Intl.DateTimeFormat("en-IN", {{
+                timeZone: "Asia/Kolkata",
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+                hour12: true
+              }}).format(now);
+              const hour24 = parseInt(new Intl.DateTimeFormat("en-IN", {{
+                timeZone: "Asia/Kolkata",
+                hour: "2-digit",
+                hour12: false
+              }}).format(now), 10);
+
+              let greet = "Good Evening";
+              if (hour24 >= 5 && hour24 < 12) greet = "Good Morning";
+              else if (hour24 >= 12 && hour24 < 17) greet = "Good Afternoon";
+
+              document.getElementById("clockTxt").textContent = istTime.toUpperCase() + " IST";
+              document.getElementById("greetingTitle").textContent = greet + " • Daily Update Portal";
+            }} catch (e) {{}}
+          }}
+          updateClock();
+          setInterval(updateClock, 1000);
+
+          // 3. Auto-Detect Streamlit Parent Theme (Light vs Dark) in Real Time
+          const heroRoot = document.getElementById("heroRoot");
+          let isDark = true;
+
+          function parseLuminance(rgbStr) {{
+            if (!rgbStr) return null;
+            const m = rgbStr.match(/\\d+/g);
+            if (!m || m.length < 3) return null;
+            const r = parseInt(m[0], 10), g = parseInt(m[1], 10), b = parseInt(m[2], 10);
+            if (m.length >= 4 && parseFloat(m[3]) === 0) return null;
+            return (0.299 * r + 0.587 * g + 0.114 * b);
+          }}
+
+          function syncTheme() {{
+            let detectedDark = null;
+            try {{
+              const pDoc = window.parent && window.parent.document;
+              if (pDoc) {{
+                const appEl = pDoc.querySelector('[data-testid="stAppViewContainer"]') || pDoc.body;
+                const bg = window.parent.getComputedStyle(appEl).backgroundColor;
+                const lum = parseLuminance(bg);
+                if (lum !== null) detectedDark = lum < 140;
+              }}
+            }} catch (err) {{}}
+
+            if (detectedDark === null && window.matchMedia) {{
+              detectedDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+            }}
+            isDark = detectedDark !== null ? detectedDark : true;
+            heroRoot.className = "hero-root " + (isDark ? "dark" : "light");
+          }}
+          syncTheme();
+          setInterval(syncTheme, 1200);
+
+          // 4. Interactive HTML5 Canvas Orbital / Robotics Node Network
+          const canvas = document.getElementById("constellationCanvas");
+          const ctx = canvas.getContext("2d");
+          let width = 0, height = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
+          let nodes = [];
+          let ripples = [];
+          const pointer = {{ x: -9999, y: -9999, active: false }};
+
+          function resizeCanvas() {{
+            const rect = heroRoot.getBoundingClientRect();
+            width = rect.width;
+            height = rect.height;
+            canvas.width = width * dpr;
+            canvas.height = height * dpr;
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            const targetCount = width < 560 ? 22 : 38;
+            if (nodes.length === 0) {{
+              for (let i = 0; i < targetCount; i++) {{
+                nodes.push({{
+                  x: Math.random() * width,
+                  y: Math.random() * height,
+                  vx: (Math.random() - 0.5) * 0.65,
+                  vy: (Math.random() - 0.5) * 0.65,
+                  r: 1.8 + Math.random() * 2.2,
+                  accent: i % 6 === 0
+                }});
+              }}
+            }}
+          }}
+          resizeCanvas();
+          window.addEventListener("resize", resizeCanvas);
+
+          function setPointer(clientX, clientY) {{
+            const rect = heroRoot.getBoundingClientRect();
+            pointer.x = clientX - rect.left;
+            pointer.y = clientY - rect.top;
+            pointer.active = true;
+          }}
+
+          heroRoot.addEventListener("mousemove", (e) => setPointer(e.clientX, e.clientY));
+          heroRoot.addEventListener("mouseleave", () => {{ pointer.active = false; }});
+          heroRoot.addEventListener("click", (e) => {{
+            setPointer(e.clientX, e.clientY);
+            ripples.push({{ x: pointer.x, y: pointer.y, r: 4, alpha: 0.75 }});
+          }});
+          heroRoot.addEventListener("touchstart", (e) => {{
+            if (e.touches.length > 0) {{
+              setPointer(e.touches[0].clientX, e.touches[0].clientY);
+              ripples.push({{ x: pointer.x, y: pointer.y, r: 4, alpha: 0.75 }});
+            }}
+          }}, {{ passive: true }});
+          heroRoot.addEventListener("touchmove", (e) => {{
+            if (e.touches.length > 0) setPointer(e.touches[0].clientX, e.touches[0].clientY);
+          }}, {{ passive: true }});
+          heroRoot.addEventListener("touchend", () => {{ pointer.active = false; }});
+
+          function animate() {{
+            ctx.clearRect(0, 0, width, height);
+            const nodeColor = isDark ? "56, 189, 248" : "37, 99, 235";
+            const accentColor = isDark ? "245, 158, 11" : "8, 145, 178";
+
+            for (let i = 0; i < nodes.length; i++) {{
+              const n = nodes[i];
+              n.x += n.vx;
+              n.y += n.vy;
+              if (n.x < 0 || n.x > width) n.vx *= -1;
+              if (n.y < 0 || n.y > height) n.vy *= -1;
+
+              if (pointer.active) {{
+                const dx = pointer.x - n.x;
+                const dy = pointer.y - n.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist < 135 && dist > 1) {{
+                  n.x += (dx / dist) * 0.55;
+                  n.y += (dy / dist) * 0.55;
+                  ctx.beginPath();
+                  ctx.moveTo(n.x, n.y);
+                  ctx.lineTo(pointer.x, pointer.y);
+                  ctx.strokeStyle = `rgba(${{accentColor}}, ${{(1 - dist / 135) * 0.5}})`;
+                  ctx.lineWidth = 1.15;
+                  ctx.stroke();
+                }}
+              }}
+
+              for (let j = i + 1; j < nodes.length; j++) {{
+                const m = nodes[j];
+                const dist = Math.hypot(n.x - m.x, n.y - m.y);
+                if (dist < 105) {{
+                  ctx.beginPath();
+                  ctx.moveTo(n.x, n.y);
+                  ctx.lineTo(m.x, m.y);
+                  ctx.strokeStyle = `rgba(${{nodeColor}}, ${{(1 - dist / 105) * (isDark ? 0.26 : 0.18)}})`;
+                  ctx.lineWidth = 1;
+                  ctx.stroke();
+                }}
+              }}
+
+              ctx.beginPath();
+              ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+              ctx.fillStyle = n.accent ? `rgba(${{accentColor}}, 0.9)` : `rgba(${{nodeColor}}, 0.78)`;
+              ctx.fill();
+            }}
+
+            for (let k = ripples.length - 1; k >= 0; k--) {{
+              const rp = ripples[k];
+              rp.r += 2.4;
+              rp.alpha -= 0.018;
+              if (rp.alpha <= 0) {{
+                ripples.splice(k, 1);
+                continue;
+              }}
+              ctx.beginPath();
+              ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+              ctx.strokeStyle = `rgba(${{accentColor}}, ${{rp.alpha}})`;
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+            }}
+
+            requestAnimationFrame(animate);
+          }}
+          animate();
+        }})();
+      </script>
+    </body>
+    </html>
+    """
+    components.html(hero_html, height=218, scrolling=False)
+
+
+# ---------------------------------------------------------------------------
+# TAILORED `e.g.` PLACEHOLDERS FOR THE 4 NORMAL TEXT BOXES
+# ---------------------------------------------------------------------------
 EXAMPLES_BY_ROLE = {
     "RM": {
         "priorities": (
@@ -217,6 +824,9 @@ EXAMPLES_BY_ROLE = {
 }
 
 
+# ---------------------------------------------------------------------------
+# REUSABLE COMPONENT: 4-CATEGORY DAILY UPDATE FORM
+# ---------------------------------------------------------------------------
 def render_update_form(
     team_id: str,
     team_meta: dict,
@@ -244,7 +854,7 @@ def render_update_form(
     with info_c1:
         if existing_entry:
             st.success(
-                f"✅ Saved at **{existing_entry['updated_at']}** — forgot something? Edit any box below and click Save again to update."
+                f"✅ Saved at **{existing_entry['updated_at']}** — forgot something? Edit any box below and click Save again to send an updated snapshot."
             )
         else:
             st.caption("💡 Enter one point per line in whichever boxes apply to your day.")
@@ -376,6 +986,9 @@ def render_update_form(
         st.rerun()
 
 
+# ---------------------------------------------------------------------------
+# REUSABLE COMPONENT: TEAM STATUS STRIP & SNAPSHOT BOARD
+# ---------------------------------------------------------------------------
 def render_status_strip(
     team_id: str,
     role_singular: str,
@@ -477,23 +1090,24 @@ def render_board_view(
             f"and re-send automatically if anyone updates an entry later on the same day."
         )
 
-    st.markdown(build_matrix_html(active_roster, updates_today), unsafe_allow_html=True)
+    st.markdown(build_matrix_html(active_roster, updates_today, for_email=False), unsafe_allow_html=True)
     if active_roster:
         with st.expander("🖼️ Preview Generated PNG Snapshot Image", expanded=False):
             st.image(png_bytes, use_container_width=True)
 
 
+# ---------------------------------------------------------------------------
+# SINGLE MAIN LINK SIGN-IN GATE (WITH INTERACTIVE COGNOSPACE HERO)
+# ---------------------------------------------------------------------------
 def render_login_screen() -> None:
-    _, center_col, _ = st.columns([1.0, 2.1, 1.0])
+    active_rms = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
+    today_label = datetime.now(IST).strftime("%a, %d %b %Y")
+
+    _, center_col, _ = st.columns([0.55, 2.6, 0.55])
     with center_col:
-        st.markdown(
-            """
-            <div class="login-shell">
-              <p class="hero-title">📋 Daily Update Portal</p>
-              <p class="hero-sub">One unified portal for Educators, RMs, and Associate Manager. Select your role below to continue.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        render_interactive_cognospace_hero(
+            active_rm_count=len(active_rms),
+            today_label=today_label,
         )
 
         role_choice = st.radio(
@@ -502,14 +1116,15 @@ def render_login_screen() -> None:
             horizontal=True,
         )
 
-        active_rms = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
-
+        # 1. EDUCATOR SIGN-IN
         if role_choice == "🎓 Educator":
             if not active_rms:
                 st.warning("No active RMs found. Please ask the Associate Manager to configure the RM roster.")
                 return
 
-            chosen_rm = st.selectbox("Select Your RM", options=active_rms, key="login_edu_rm")
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                chosen_rm = st.selectbox("Select Your RM", options=active_rms, key="login_edu_rm")
             edu_team_id = make_edu_team_id(chosen_rm)
             edu_roster = db.get_team_roster(edu_team_id, active_only=True)
 
@@ -521,16 +1136,23 @@ def render_login_screen() -> None:
                 return
 
             edu_names = [m["member_name"] for m in edu_roster]
-            chosen_edu = st.selectbox("Select Your Name", options=edu_names, key="login_edu_name")
+            with sc2:
+                chosen_edu = st.selectbox("Select Your Name", options=edu_names, key="login_edu_name")
+
             edu_rec = db.get_member_record(edu_team_id, chosen_edu)
             saved_pin = edu_rec["member_pin"] if edu_rec else ""
 
             if not saved_pin:
                 st.info(f"👋 First time here, **{chosen_edu}**! Create a 4-digit PIN to keep your updates private.")
                 with st.form("edu_first_pin_form"):
-                    new_p1 = st.text_input("Create 4-Digit PIN", type="password", placeholder="e.g. 1234")
-                    new_p2 = st.text_input("Confirm 4-Digit PIN", type="password", placeholder="Re-enter PIN")
-                    ok_btn = st.form_submit_button("🔐 Set PIN & Open My Update Form", type="primary", use_container_width=True)
+                    pc1, pc2 = st.columns(2)
+                    new_p1 = pc1.text_input("Create 4-Digit PIN", type="password", placeholder="e.g. 1234")
+                    new_p2 = pc2.text_input("Confirm 4-Digit PIN", type="password", placeholder="Re-enter PIN")
+                    ok_btn = st.form_submit_button(
+                        "🔐 Set PIN & Open My Update Form",
+                        type="primary",
+                        use_container_width=True,
+                    )
                 if ok_btn:
                     if len(new_p1.strip()) < 4:
                         st.error("Please enter at least 4 digits/characters.")
@@ -548,7 +1170,11 @@ def render_login_screen() -> None:
             else:
                 with st.form("edu_login_form"):
                     pin_in = st.text_input("Enter Your 4-Digit PIN", type="password")
-                    login_btn = st.form_submit_button("✍️ Open My Daily Update", type="primary", use_container_width=True)
+                    login_btn = st.form_submit_button(
+                        "✍️ Open My Daily Update",
+                        type="primary",
+                        use_container_width=True,
+                    )
                 if login_btn:
                     if pin_in.strip() == saved_pin:
                         st.session_state["auth"] = {
@@ -561,6 +1187,7 @@ def render_login_screen() -> None:
                     else:
                         st.error(f"Incorrect PIN. (If you forgot it, ask RM {chosen_rm} to reset your PIN.)")
 
+        # 2. RM SIGN-IN
         elif role_choice == "👔 RM":
             if not active_rms:
                 st.warning("No active RMs configured yet.")
@@ -577,8 +1204,9 @@ def render_login_screen() -> None:
             if not saved_rm_pin:
                 st.info(f"👋 Welcome **{chosen_rm}**! Create your 4-digit RM PIN to unlock your RM & Educator workspace.")
                 with st.form("rm_first_pin_form"):
-                    rp1 = st.text_input("Create 4-Digit RM PIN", type="password", placeholder="e.g. 4512")
-                    rp2 = st.text_input("Confirm 4-Digit RM PIN", type="password", placeholder="Re-enter PIN")
+                    rc1, rc2 = st.columns(2)
+                    rp1 = rc1.text_input("Create 4-Digit RM PIN", type="password", placeholder="e.g. 4512")
+                    rp2 = rc2.text_input("Confirm 4-Digit RM PIN", type="password", placeholder="Re-enter PIN")
                     rm_set_btn = st.form_submit_button("🔐 Set RM PIN & Sign In", type="primary", use_container_width=True)
                 if rm_set_btn:
                     if len(rp1.strip()) < 4:
@@ -596,7 +1224,11 @@ def render_login_screen() -> None:
             else:
                 with st.form("rm_login_form"):
                     rm_pin_in = st.text_input("Enter Your RM PIN", type="password")
-                    rm_login_btn = st.form_submit_button("🚀 Sign In to RM Workspace", type="primary", use_container_width=True)
+                    rm_login_btn = st.form_submit_button(
+                        "🚀 Sign In to RM Workspace",
+                        type="primary",
+                        use_container_width=True,
+                    )
                 if rm_login_btn:
                     master_pin = get_secret("MANAGER_PIN", "1234")
                     if rm_pin_in.strip() in (saved_rm_pin, master_pin):
@@ -609,10 +1241,15 @@ def render_login_screen() -> None:
                     else:
                         st.error("Incorrect RM PIN. (Ask the Associate Manager if you need a PIN reset.)")
 
+        # 3. ASSOCIATE MANAGER SIGN-IN
         else:
             with st.form("mgr_login_form"):
                 mgr_pin_in = st.text_input("Enter Associate Manager PIN", type="password")
-                mgr_btn = st.form_submit_button("🛡️ Sign In as Associate Manager", type="primary", use_container_width=True)
+                mgr_btn = st.form_submit_button(
+                    "🛡️ Sign In as Associate Manager",
+                    type="primary",
+                    use_container_width=True,
+                )
             if mgr_btn:
                 if mgr_pin_in.strip() == get_secret("MANAGER_PIN", "1234"):
                     st.session_state["auth"] = {"role": "MANAGER", "member_name": "Associate Manager"}
@@ -621,7 +1258,9 @@ def render_login_screen() -> None:
                     st.error("Incorrect Associate Manager PIN.")
 
 
-# MAIN ROUTER
+# ===========================================================================
+# MAIN ROUTER: STRICT ROLE-ISOLATED VIEWS
+# ===========================================================================
 auth = st.session_state.get("auth")
 
 if not auth:
@@ -629,7 +1268,7 @@ if not auth:
     st.stop()
 
 today_ist = datetime.now(IST).date()
-top_hdr_col, top_date_col, top_out_col = st.columns([3.3, 1.1, 0.7])
+top_hdr_col, top_date_col, top_out_col = st.columns([3.2, 1.1, 0.8])
 
 with top_date_col:
     selected_date: date = st.date_input(
@@ -644,7 +1283,9 @@ with top_out_col:
         st.session_state.pop("_active_form_key", None)
         st.rerun()
 
+# ---------------------------------------------------------------------------
 # VIEW 1: EDUCATOR VIEW (SINGLE FORM ONLY — NO EXTRA TABS OR OTHER TEAMS)
+# ---------------------------------------------------------------------------
 if auth["role"] == "EDUCATOR":
     edu_name = auth["member_name"]
     owner_rm = auth["owner_rm"]
@@ -654,12 +1295,14 @@ if auth["role"] == "EDUCATOR":
     with top_hdr_col:
         st.markdown(
             f"""
-            <div class="hero-card hero-edu">
-              <p class="hero-title">🎓 Daily Update — {edu_name}</p>
-              <p class="hero-sub">
-                {selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp;
-                Reporting to: <strong>RM {owner_rm}</strong>
-              </p>
+            <div class="cs-workspace-bar cs-workspace-edu">
+              <div class="cs-ws-left">
+                <div class="cs-ws-badge">🎓</div>
+                <div>
+                  <p class="cs-ws-title">CognoSpace Daily Update — {edu_name}</p>
+                  <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Reporting to <strong>RM {owner_rm}</strong></p>
+                </div>
+              </div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -674,7 +1317,9 @@ if auth["role"] == "EDUCATOR":
         recipient_label=f"RM {owner_rm}",
     )
 
+# ---------------------------------------------------------------------------
 # VIEW 2: RM VIEW (OWN RM UPDATE + RM BOARD + ONLY THIS RM'S EDUCATORS)
+# ---------------------------------------------------------------------------
 elif auth["role"] == "RM":
     rm_name = auth["member_name"]
     edu_team_id = auth["edu_team_id"]
@@ -684,12 +1329,14 @@ elif auth["role"] == "RM":
     with top_hdr_col:
         st.markdown(
             f"""
-            <div class="hero-card hero-rm">
-              <p class="hero-title">👔 RM Workspace — {rm_name}</p>
-              <p class="hero-sub">
-                {selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp;
-                Submit your RM update & manage <strong>{rm_name}'s Educators</strong>
-              </p>
+            <div class="cs-workspace-bar">
+              <div class="cs-ws-left">
+                <div class="cs-ws-badge">👔</div>
+                <div>
+                  <p class="cs-ws-title">CognoSpace RM Workspace — {rm_name}</p>
+                  <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Your RM Update &amp; <strong>{rm_name}'s Educators</strong></p>
+                </div>
+              </div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -699,7 +1346,7 @@ elif auth["role"] == "RM":
         [
             "✍️ My RM Daily Update",
             "📊 RM Team Board",
-            f"🎓 My Educators' Updates ({rm_name})",
+            f"🎓 My Educators ({rm_name})",
             "⚙️ Manage My Educators",
         ]
     )
@@ -821,7 +1468,7 @@ elif auth["role"] == "RM":
 
             with st.form(f"add_edu_form_{edu_team_id}", clear_on_submit=True):
                 ac1, ac2 = st.columns([1.6, 1.2])
-                new_edu_name = ac1.text_input("Educator Name", placeholder="e.g. Abhiram")
+                new_edu_name = ac1.text_input("Educator Name", placeholder="e.g. Sri Latha Battu")
                 new_edu_pin = ac2.text_input(
                     "Initial 4-Digit PIN (optional)",
                     placeholder="Blank = set on 1st login",
@@ -864,19 +1511,23 @@ elif auth["role"] == "RM":
                     else:
                         st.warning("PIN must be ≥4 chars.")
 
-# VIEW 3: ASSOCIATE MANAGER VIEW
+# ---------------------------------------------------------------------------
+# VIEW 3: ASSOCIATE MANAGER VIEW (RM BOARD & CEO SNAPSHOT + ADMIN CONTROLS)
+# ---------------------------------------------------------------------------
 elif auth["role"] == "MANAGER":
     rm_team_meta = db.get_team(RM_TEAM_ID)
 
     with top_hdr_col:
         st.markdown(
             f"""
-            <div class="hero-card hero-rm">
-              <p class="hero-title">🛡️ Associate Manager Portal</p>
-              <p class="hero-sub">
-                {selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp;
-                Consolidated RM Daily Updates & CEO Snapshot
-              </p>
+            <div class="cs-workspace-bar">
+              <div class="cs-ws-left">
+                <div class="cs-ws-badge">🛡️</div>
+                <div>
+                  <p class="cs-ws-title">CognoSpace Associate Manager Portal</p>
+                  <p class="cs-ws-sub">{selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp; Consolidated RM Daily Updates &amp; CEO Snapshot</p>
+                </div>
+              </div>
             </div>
             """,
             unsafe_allow_html=True,
