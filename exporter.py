@@ -1,8 +1,9 @@
 """
-Snapshot Generator (PNG + Excel), Theme-Adaptive Matrix Renderer, and GChat / Email Dispatcher (V5).
-- Theme-Adaptive & Responsive UI Matrix: Adapts automatically to Dark/Light themes and mobile/desktop screens.
-- CognoSpace Branded PNG Snapshot: Renders an executive CognoSpace orbital badge (or custom logo.png if present)
-  and `[Updated #N]` revision tags for same-day edits.
+Snapshot Generator (PNG + Excel), Theme-Adaptive Matrix Renderer, and GChat / Email Dispatcher (V5.1).
+- Permanent High-Contrast Logo Plaque: Auto-trims transparent whitespace on `cognospace_logo.png` / `logo.png`
+  and mounts it inside a `#FFFFFF` rounded brand plaque so dark charcoal ("Space®" / "Experiential Learning")
+  and orange ("Cogno") remain sharp against dark banners, with dynamic header sizing to prevent title overlap.
+- Theme-Adaptive & Responsive UI Matrix: Adapts to Dark/Light themes and mobile/desktop screens.
 - Strict Recipient Isolation: RM board -> Associate Manager; Educator boards -> Respective RM only.
 """
 
@@ -92,53 +93,77 @@ def _team_labels(team_meta: dict | None) -> tuple[str, str, str]:
     )
 
 
+def _prepare_logo_image(
+    logo_path: str | None = None,
+    max_w: int = 195,
+    max_h: int = 44,
+) -> Image.Image | None:
+    """Loads, auto-crops transparent margins, and scales the company logo with Lanczos resampling."""
+    search_paths = ([logo_path] if logo_path else []) + list(LOGO_CANDIDATES)
+    chosen_logo = next((p for p in search_paths if p and os.path.isfile(p)), None)
+    if not chosen_logo:
+        return None
+    try:
+        logo_img = Image.open(chosen_logo).convert("RGBA")
+        bbox = logo_img.getchannel("A").getbbox()
+        if bbox:
+            logo_img = logo_img.crop(bbox)
+        ratio = min(max_w / max(1, logo_img.width), max_h / max(1, logo_img.height))
+        new_size = (max(1, int(logo_img.width * ratio)), max(1, int(logo_img.height * ratio)))
+        return logo_img.resize(new_size, Image.Resampling.LANCZOS)
+    except Exception:
+        return None
+
+
 def _draw_cognospace_brand(
     img: Image.Image,
     draw: ImageDraw.Draw,
     right_x: int,
     top_y: int,
-    logo_path: str | None = None,
+    banner_inner_h: int,
+    prepared_logo: Image.Image | None,
 ) -> None:
-    """Draws custom logo.png if present in repo, otherwise renders a crisp CognoSpace orbital badge."""
-    chosen_logo = None
-    search_paths = ([logo_path] if logo_path else []) + list(LOGO_CANDIDATES)
-    for candidate in search_paths:
-        if candidate and os.path.isfile(candidate):
-            chosen_logo = candidate
-            break
+    """
+    Mounts the logo inside a pure-white (`#FFFFFF`) rounded brand plaque so both
+    dark-charcoal ("Space®" / "Experiential Learning") and orange ("Cogno") stay high-contrast.
+    """
+    if prepared_logo is not None:
+        pad_x, pad_y = 15, 7
+        plaque_w = prepared_logo.width + pad_x * 2
+        plaque_h = prepared_logo.height + pad_y * 2
+        px0 = right_x - plaque_w - 16
+        py0 = top_y + (banner_inner_h - plaque_h) // 2
 
-    if chosen_logo:
-        try:
-            logo_img = Image.open(chosen_logo).convert("RGBA")
-            max_h = 48
-            ratio = min(180 / max(1, logo_img.width), max_h / max(1, logo_img.height))
-            new_size = (max(1, int(logo_img.width * ratio)), max(1, int(logo_img.height * ratio)))
-            logo_img = logo_img.resize(new_size, Image.Resampling.LANCZOS)
-            paste_x = right_x - new_size[0] - 18
-            paste_y = top_y + (76 - new_size[1]) // 2
-            img.paste(logo_img, (paste_x, paste_y), logo_img)
-            return
-        except Exception:
-            pass
+        draw.rounded_rectangle(
+            [px0, py0, px0 + plaque_w, py0 + plaque_h],
+            radius=12,
+            fill="#FFFFFF",
+            outline="#E2E8F0",
+            width=1,
+        )
+        img.paste(prepared_logo, (px0 + pad_x, py0 + pad_y), prepared_logo)
+        return
 
-    # Vector-style CognoSpace orbital emblem + wordmark pill
-    badge_w, badge_h = 186, 44
-    bx0 = right_x - badge_w - 18
-    by0 = top_y + 16
+    badge_w, badge_h = 196, 48
+    bx0 = right_x - badge_w - 16
+    by0 = top_y + (banner_inner_h - badge_h) // 2
     draw.rounded_rectangle(
         [bx0, by0, bx0 + badge_w, by0 + badge_h],
-        radius=22,
-        fill="#1E293B",
-        outline="#38BDF8",
-        width=2,
+        radius=12,
+        fill="#FFFFFF",
+        outline="#E2E8F0",
+        width=1,
     )
-    cx, cy = bx0 + 24, by0 + 22
-    draw.ellipse([cx - 12, cy - 6, cx + 12, cy + 6], outline="#38BDF8", width=2)
-    draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill="#60A5FA")
-    draw.ellipse([cx + 9, cy - 8, cx + 14, cy - 3], fill="#F59E0B")
+    cx, cy = bx0 + 24, by0 + 24
+    draw.arc([cx - 13, cy - 13, cx + 13, cy + 13], start=35, end=325, fill="#F58220", width=3)
+    draw.ellipse([cx - 7, cy - 7, cx + 7, cy + 7], fill="#374151")
+    draw.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill="#FFFFFF")
 
-    font_brand = _load_font(14, bold=True)
-    draw.text((bx0 + 44, by0 + 13), "COGNOSPACE", fill="#F8FAFC", font=font_brand)
+    font_brand = _load_font(15, bold=True)
+    cogno_x = bx0 + 44
+    draw.text((cogno_x, by0 + 14), "Cogno", fill="#F58220", font=font_brand)
+    cogno_w = int(draw.textlength("Cogno", font=font_brand))
+    draw.text((cogno_x + cogno_w, by0 + 14), "Space", fill="#374151", font=font_brand)
 
 
 def generate_snapshot_png(
@@ -150,26 +175,45 @@ def generate_snapshot_png(
     triggered_by: str = "",
     logo_path: str | None = None,
 ) -> bytes:
-    """Renders a high-contrast PNG table snapshot with CognoSpace branding and revision tags."""
+    """Renders a high-contrast PNG table snapshot with white-plaque CognoSpace branding."""
     title_prefix, role_noun, _ = _team_labels(team_meta)
     rev_tag = f"  [Updated #{revision_number}]" if revision_number > 1 else ""
 
-    font_title = _load_font(23, bold=True)
+    font_title = _load_font(22, bold=True)
     font_sub = _load_font(14, bold=False)
     font_hdr = _load_font(16, bold=True)
     font_cat = _load_font(14, bold=True)
     font_cell = _load_font(14, bold=False)
+
+    title_str = f"{title_prefix} — {report_date.strftime('%d %b %Y (%A)')}{rev_tag}"
+    done_cnt = sum(1 for m in team_names if m in updates_by_member)
+    ts_str = datetime.now(IST).strftime("%I:%M %p IST")
+    by_note = f"  |  Updated by: {triggered_by}" if (revision_number > 1 and triggered_by) else ""
+    sub_str = f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}{by_note}"
+
+    prepared_logo = _prepare_logo_image(logo_path=logo_path)
+    reserved_brand_w = (prepared_logo.width + 64) if prepared_logo is not None else 232
+
+    probe_draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    max_text_w = int(
+        max(
+            probe_draw.textlength(title_str, font=font_title),
+            probe_draw.textlength(sub_str, font=font_sub),
+        )
+    )
+    min_header_table_w = max_text_w + reserved_brand_w + 48
 
     cat_col_w = 220
     col_w = 255
     pad = 14
     line_h = 20
     margin = 28
-    banner_h = 88
+    banner_h = 92
+    banner_inner_h = banner_h - 14
     header_row_h = 48
 
     cols = team_names if team_names else ["Team"]
-    table_w = max(920, cat_col_w + col_w * len(cols))
+    table_w = max(920, min_header_table_w, cat_col_w + col_w * len(cols))
 
     wrapped_grid: dict[tuple[str, str], list[str]] = {}
     row_heights: list[int] = []
@@ -204,27 +248,21 @@ def generate_snapshot_png(
 
     banner_color = "#0F172A" if (not team_meta or team_meta.get("team_type") == "RM") else "#1E3A8A"
     draw.rounded_rectangle(
-        [margin, margin, margin + table_w, margin + banner_h - 12],
+        [margin, margin, margin + table_w, margin + banner_inner_h],
         radius=12,
         fill=banner_color,
     )
-    draw.text(
-        (margin + 20, margin + 14),
-        f"{title_prefix} — {report_date.strftime('%d %b %Y (%A)')}{rev_tag}",
-        fill="#FFFFFF",
-        font=font_title,
-    )
-    done_cnt = sum(1 for m in team_names if m in updates_by_member)
-    ts_str = datetime.now(IST).strftime("%I:%M %p IST")
-    by_note = f"  |  Updated by: {triggered_by}" if (revision_number > 1 and triggered_by) else ""
-    draw.text(
-        (margin + 20, margin + 47),
-        f"Completion: {done_cnt}/{len(team_names)} {role_noun}  |  Generated: {ts_str}{by_note}",
-        fill="#CBD5E1",
-        font=font_sub,
-    )
+    draw.text((margin + 20, margin + 15), title_str, fill="#FFFFFF", font=font_title)
+    draw.text((margin + 20, margin + 48), sub_str, fill="#CBD5E1", font=font_sub)
 
-    _draw_cognospace_brand(img, draw, margin + table_w, margin, logo_path=logo_path)
+    _draw_cognospace_brand(
+        img=img,
+        draw=draw,
+        right_x=margin + table_w,
+        top_y=margin,
+        banner_inner_h=banner_inner_h,
+        prepared_logo=prepared_logo,
+    )
 
     dyn_col_w = max(col_w, (table_w - cat_col_w) // max(1, len(cols)))
 
@@ -376,13 +414,6 @@ def build_matrix_html(
     updates_by_member: dict[str, dict],
     for_email: bool = False,
 ) -> str:
-    """
-    Renders the consolidated team update matrix:
-    - `for_email=False` (Streamlit UI): Uses CSS custom properties (`var(--text-color)`,
-      `var(--secondary-background-color)`) and mobile media queries so it adapts cleanly
-      to Dark Mode, Light Mode, phones, tablets, and desktops.
-    - `for_email=True` (Email body): Uses explicit inline hex colors for Gmail/Outlook compatibility.
-    """
     if not team_names:
         return "<p style='opacity:0.75;'>No active members added to this team yet.</p>"
 
