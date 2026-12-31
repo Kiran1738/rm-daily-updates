@@ -1,11 +1,14 @@
 """
-Database & Atomic Last-Person Trigger Engine for RM Daily Updates.
-- Locally: Works out-of-the-box using built-in SQLite (WAL + BEGIN IMMEDIATE locking).
-- Streamlit Cloud: Supports permanent cloud PostgreSQL (Neon / Supabase) via DATABASE_URL.
+Multi-Team Database & Atomic Last-Person Trigger Engine (V2).
+Supports:
+  1. Core RM Team ("rm_team") -> sends snapshot to Associate Manager.
+  2. Per-RM Educator Teams ("edu_<slug>") -> sends snapshot ONLY to that specific RM.
+Includes automatic zero-downtime migration from V1 tables (team_members, daily_updates, dispatch_log).
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -13,7 +16,9 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 
-DEFAULT_TEAM = [
+RM_TEAM_ID = "rm_team"
+
+DEFAULT_RMS = [
     ("Devi", 1),
     ("Uday", 2),
     ("Vijji", 3),
@@ -21,6 +26,11 @@ DEFAULT_TEAM = [
     ("Pallavi G", 5),
     ("Varma", 6),
 ]
+
+
+def make_edu_team_id(rm_name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", rm_name.strip().lower()).strip("_")
+    return f"edu_{slug}"
 
 
 class DatabaseManager:
@@ -37,7 +47,7 @@ class DatabaseManager:
                 if raw.startswith("sqlite:///")
                 else (raw or "rm_updates.db")
             )
-        self._init_schema()
+        self._init_and_migrate_schema()
 
     @property
     def ph(self) -> str:
@@ -54,7 +64,7 @@ class DatabaseManager:
                 with conn:
                     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                         if write_lock:
-                            cur.execute("SELECT pg_advisory_xact_lock(948271);")
+                            cur.execute("SELECT pg_advisory_xact_lock(948272);")
                         yield cur
             finally:
                 conn.close()
@@ -73,143 +83,337 @@ class DatabaseManager:
             finally:
                 conn.close()
 
-    def _init_schema(self) -> None:
+    def _table_exists(self, cur, table_name: str) -> bool:
+        p = self.ph
+        if self.is_postgres:
+            cur.execute(
+                f"SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = {p};",
+                (table_name,),
+            )
+        else:
+            cur.execute(
+                f"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = {p};",
+                (table_name,),
+            )
+        return cur.fetchone() is not None
+
+    def _init_and_migrate_schema(self) -> None:
         p = self.ph
         with self.transaction(write_lock=True) as cur:
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS team_members (
-                    rm_name TEXT PRIMARY KEY,
-                    display_order INTEGER NOT NULL DEFAULT 99,
-                    is_active INTEGER NOT NULL DEFAULT 1
+                CREATE TABLE IF NOT EXISTS portal_teams (
+                    team_id TEXT PRIMARY KEY,
+                    team_name TEXT NOT NULL,
+                    team_type TEXT NOT NULL,
+                    owner_rm TEXT NOT NULL DEFAULT '',
+                    recipient_email TEXT NOT NULL DEFAULT '',
+                    webhook_url TEXT NOT NULL DEFAULT '',
+                    team_pin TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS daily_updates (
+                CREATE TABLE IF NOT EXISTS portal_members (
+                    team_id TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
+                    display_order INTEGER NOT NULL DEFAULT 99,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (team_id, member_name)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS portal_updates (
+                    team_id TEXT NOT NULL,
                     report_date TEXT NOT NULL,
-                    rm_name TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
                     is_leave INTEGER NOT NULL DEFAULT 0,
                     priorities TEXT NOT NULL DEFAULT '',
                     sessions TEXT NOT NULL DEFAULT '',
                     contributions TEXT NOT NULL DEFAULT '',
                     next_plan TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (report_date, rm_name)
+                    PRIMARY KEY (team_id, report_date, member_name)
                 );
                 """
             )
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS dispatch_log (
-                    report_date TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS portal_dispatch_log (
+                    team_id TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
                     status TEXT NOT NULL,
                     triggered_by TEXT NOT NULL,
                     sent_at TEXT NOT NULL,
-                    details TEXT NOT NULL DEFAULT ''
+                    details TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (team_id, report_date)
                 );
                 """
             )
-            cur.execute("SELECT COUNT(*) AS cnt FROM team_members;")
-            row = cur.fetchone()
-            cnt = row["cnt"] if row else 0
-            if cnt == 0:
-                for name, order in DEFAULT_TEAM:
-                    cur.execute(
-                        f"INSERT INTO team_members (rm_name, display_order, is_active) VALUES ({p}, {p}, 1);",
-                        (name, order),
-                    )
 
-    def get_team_roster(self, active_only: bool = True) -> list[dict]:
-        sql = "SELECT rm_name, display_order, is_active FROM team_members"
-        if active_only:
-            sql += " WHERE is_active = 1"
-        sql += " ORDER BY display_order ASC, rm_name ASC;"
+            # Seed core RM team and migrate any existing V1 data automatically
+            cur.execute(f"SELECT team_id FROM portal_teams WHERE team_id = {p};", (RM_TEAM_ID,))
+            if not cur.fetchone():
+                cur.execute(
+                    f"""
+                    INSERT INTO portal_teams (team_id, team_name, team_type, owner_rm, recipient_email, webhook_url, team_pin)
+                    VALUES ({p}, 'RM Daily Update', 'RM', '', '', '', '');
+                    """,
+                    (RM_TEAM_ID,),
+                )
+
+                if self._table_exists(cur, "team_members"):
+                    cur.execute("SELECT rm_name, display_order, is_active FROM team_members;")
+                    v1_members = cur.fetchall()
+                    for m in v1_members:
+                        cur.execute(
+                            f"""
+                            INSERT INTO portal_members (team_id, member_name, display_order, is_active)
+                            VALUES ({p}, {p}, {p}, {p})
+                            ON CONFLICT (team_id, member_name) DO NOTHING;
+                            """,
+                            (RM_TEAM_ID, m["rm_name"], m["display_order"], m["is_active"]),
+                        )
+                else:
+                    v1_members = []
+
+                if not v1_members:
+                    for name, order in DEFAULT_RMS:
+                        cur.execute(
+                            f"""
+                            INSERT INTO portal_members (team_id, member_name, display_order, is_active)
+                            VALUES ({p}, {p}, {p}, 1)
+                            ON CONFLICT (team_id, member_name) DO NOTHING;
+                            """,
+                            (RM_TEAM_ID, name, order),
+                        )
+
+                if self._table_exists(cur, "daily_updates"):
+                    cur.execute(
+                        "SELECT report_date, rm_name, is_leave, priorities, sessions, contributions, next_plan, updated_at FROM daily_updates;"
+                    )
+                    for u in cur.fetchall():
+                        cur.execute(
+                            f"""
+                            INSERT INTO portal_updates
+                                (team_id, report_date, member_name, is_leave, priorities, sessions, contributions, next_plan, updated_at)
+                            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+                            ON CONFLICT (team_id, report_date, member_name) DO NOTHING;
+                            """,
+                            (
+                                RM_TEAM_ID,
+                                str(u["report_date"]),
+                                u["rm_name"],
+                                u["is_leave"],
+                                u["priorities"],
+                                u["sessions"],
+                                u["contributions"],
+                                u["next_plan"],
+                                u["updated_at"],
+                            ),
+                        )
+
+                if self._table_exists(cur, "dispatch_log"):
+                    cur.execute("SELECT report_date, status, triggered_by, sent_at, details FROM dispatch_log;")
+                    for d in cur.fetchall():
+                        cur.execute(
+                            f"""
+                            INSERT INTO portal_dispatch_log (team_id, report_date, status, triggered_by, sent_at, details)
+                            VALUES ({p}, {p}, {p}, {p}, {p}, {p})
+                            ON CONFLICT (team_id, report_date) DO NOTHING;
+                            """,
+                            (
+                                RM_TEAM_ID,
+                                str(d["report_date"]),
+                                d["status"],
+                                d["triggered_by"],
+                                d["sent_at"],
+                                d["details"],
+                            ),
+                        )
+
+            # Ensure every RM in rm_team has an isolated Educator Team workspace
+            cur.execute(
+                f"SELECT member_name FROM portal_members WHERE team_id = {p} ORDER BY display_order ASC;",
+                (RM_TEAM_ID,),
+            )
+            for r in cur.fetchall():
+                rm_name = r["member_name"]
+                edu_id = make_edu_team_id(rm_name)
+                cur.execute(
+                    f"""
+                    INSERT INTO portal_teams (team_id, team_name, team_type, owner_rm, recipient_email, webhook_url, team_pin)
+                    VALUES ({p}, {p}, 'EDUCATOR', {p}, '', '', '')
+                    ON CONFLICT (team_id) DO NOTHING;
+                    """,
+                    (edu_id, f"{rm_name}'s Educators", rm_name),
+                )
+
+    def list_teams(self, include_inactive_rm_teams: bool = False) -> list[dict]:
+        p = self.ph
         with self.transaction() as cur:
-            cur.execute(sql)
+            cur.execute("SELECT * FROM portal_teams ORDER BY team_type DESC, team_name ASC;")
+            teams = [dict(r) for r in cur.fetchall()]
+            if include_inactive_rm_teams:
+                return teams
+            cur.execute(
+                f"SELECT member_name, display_order, is_active FROM portal_members WHERE team_id = {p};",
+                (RM_TEAM_ID,),
+            )
+            rm_meta = {r["member_name"]: (r["is_active"], r["display_order"]) for r in cur.fetchall()}
+
+        rm_core = [t for t in teams if t["team_id"] == RM_TEAM_ID]
+        edu_teams = [
+            t
+            for t in teams
+            if t["team_type"] == "EDUCATOR" and bool(rm_meta.get(t["owner_rm"], (1, 99))[0])
+        ]
+        edu_teams.sort(key=lambda t: (rm_meta.get(t["owner_rm"], (1, 99))[1], t["owner_rm"]))
+        return rm_core + edu_teams
+
+    def get_team(self, team_id: str) -> dict | None:
+        p = self.ph
+        with self.transaction() as cur:
+            cur.execute(f"SELECT * FROM portal_teams WHERE team_id = {p};", (team_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def update_team_settings(
+        self,
+        team_id: str,
+        recipient_email: str,
+        webhook_url: str,
+        team_pin: str | None = None,
+    ) -> None:
+        p = self.ph
+        with self.transaction(write_lock=True) as cur:
+            if team_pin is not None and team_pin.strip():
+                cur.execute(
+                    f"""
+                    UPDATE portal_teams
+                    SET recipient_email = {p}, webhook_url = {p}, team_pin = {p}
+                    WHERE team_id = {p};
+                    """,
+                    (recipient_email.strip(), webhook_url.strip(), team_pin.strip(), team_id),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    UPDATE portal_teams
+                    SET recipient_email = {p}, webhook_url = {p}
+                    WHERE team_id = {p};
+                    """,
+                    (recipient_email.strip(), webhook_url.strip(), team_id),
+                )
+
+    def get_team_roster(self, team_id: str, active_only: bool = True) -> list[dict]:
+        p = self.ph
+        sql = f"SELECT member_name, display_order, is_active FROM portal_members WHERE team_id = {p}"
+        if active_only:
+            sql += " AND is_active = 1"
+        sql += " ORDER BY display_order ASC, member_name ASC;"
+        with self.transaction() as cur:
+            cur.execute(sql, (team_id,))
             return [
                 {
-                    "rm_name": r["rm_name"],
+                    "member_name": r["member_name"],
                     "display_order": r["display_order"],
                     "is_active": bool(r["is_active"]),
                 }
                 for r in cur.fetchall()
             ]
 
-    def set_member_active(self, rm_name: str, is_active: bool) -> None:
+    def set_member_active(self, team_id: str, member_name: str, is_active: bool) -> None:
         p = self.ph
         with self.transaction(write_lock=True) as cur:
             cur.execute(
-                f"UPDATE team_members SET is_active = {p} WHERE rm_name = {p};",
-                (1 if is_active else 0, rm_name),
+                f"UPDATE portal_members SET is_active = {p} WHERE team_id = {p} AND member_name = {p};",
+                (1 if is_active else 0, team_id, member_name),
             )
 
-    def add_team_member(self, rm_name: str) -> bool:
-        clean = rm_name.strip()
+    def add_team_member(self, team_id: str, member_name: str) -> bool:
+        clean = member_name.strip()
         if not clean:
             return False
         p = self.ph
         with self.transaction(write_lock=True) as cur:
-            cur.execute(f"SELECT rm_name FROM team_members WHERE rm_name = {p};", (clean,))
+            cur.execute(
+                f"SELECT member_name FROM portal_members WHERE team_id = {p} AND LOWER(member_name) = LOWER({p});",
+                (team_id, clean),
+            )
             if cur.fetchone():
                 return False
-            cur.execute("SELECT COUNT(*) AS cnt FROM team_members;")
+            cur.execute(f"SELECT COUNT(*) AS cnt FROM portal_members WHERE team_id = {p};", (team_id,))
             next_order = int(cur.fetchone()["cnt"]) + 1
             cur.execute(
-                f"INSERT INTO team_members (rm_name, display_order, is_active) VALUES ({p}, {p}, 1);",
-                (clean, next_order),
+                f"INSERT INTO portal_members (team_id, member_name, display_order, is_active) VALUES ({p}, {p}, {p}, 1);",
+                (team_id, clean, next_order),
             )
+            if team_id == RM_TEAM_ID:
+                edu_id = make_edu_team_id(clean)
+                cur.execute(
+                    f"""
+                    INSERT INTO portal_teams (team_id, team_name, team_type, owner_rm, recipient_email, webhook_url, team_pin)
+                    VALUES ({p}, {p}, 'EDUCATOR', {p}, '', '', '')
+                    ON CONFLICT (team_id) DO NOTHING;
+                    """,
+                    (edu_id, f"{clean}'s Educators", clean),
+                )
         return True
 
-    def get_updates_for_date(self, target_date: date) -> dict[str, dict]:
+    def get_updates_for_date(self, team_id: str, target_date: date) -> dict[str, dict]:
         p = self.ph
         d_str = target_date.isoformat()
         with self.transaction() as cur:
             cur.execute(
-                f"SELECT * FROM daily_updates WHERE report_date = {p};",
-                (d_str,),
+                f"SELECT * FROM portal_updates WHERE team_id = {p} AND report_date = {p};",
+                (team_id, d_str),
             )
             result = {}
             for r in cur.fetchall():
                 item = dict(r)
                 item["is_leave"] = bool(item["is_leave"])
-                result[item["rm_name"]] = item
+                result[item["member_name"]] = item
             return result
 
-    def get_previous_plan(self, rm_name: str, before_date: date) -> tuple[str | None, str]:
+    def get_previous_plan(self, team_id: str, member_name: str, before_date: date) -> tuple[str | None, str]:
         p = self.ph
         d_str = before_date.isoformat()
         with self.transaction() as cur:
             cur.execute(
                 f"""
                 SELECT report_date, next_plan
-                FROM daily_updates
-                WHERE rm_name = {p} AND report_date < {p} AND is_leave = 0 AND TRIM(next_plan) != ''
+                FROM portal_updates
+                WHERE team_id = {p} AND member_name = {p} AND report_date < {p}
+                  AND is_leave = 0 AND TRIM(next_plan) != ''
                 ORDER BY report_date DESC
                 LIMIT 1;
                 """,
-                (rm_name, d_str),
+                (team_id, member_name, d_str),
             )
             row = cur.fetchone()
             if row:
                 return row["report_date"], row["next_plan"].strip()
             return None, ""
 
-    def get_dispatch_status(self, target_date: date) -> dict | None:
+    def get_dispatch_status(self, team_id: str, target_date: date) -> dict | None:
         p = self.ph
         with self.transaction() as cur:
             cur.execute(
-                f"SELECT * FROM dispatch_log WHERE report_date = {p};",
-                (target_date.isoformat(),),
+                f"SELECT * FROM portal_dispatch_log WHERE team_id = {p} AND report_date = {p};",
+                (team_id, target_date.isoformat()),
             )
             row = cur.fetchone()
             return dict(row) if row else None
 
     def save_update_and_check_trigger(
         self,
+        team_id: str,
         target_date: date,
-        rm_name: str,
+        member_name: str,
         is_leave: bool,
         priorities: str,
         sessions: str,
@@ -230,10 +434,10 @@ class DatabaseManager:
         with self.transaction(write_lock=True) as cur:
             cur.execute(
                 f"""
-                INSERT INTO daily_updates
-                    (report_date, rm_name, is_leave, priorities, sessions, contributions, next_plan, updated_at)
-                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
-                ON CONFLICT (report_date, rm_name) DO UPDATE SET
+                INSERT INTO portal_updates
+                    (team_id, report_date, member_name, is_leave, priorities, sessions, contributions, next_plan, updated_at)
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, report_date, member_name) DO UPDATE SET
                     is_leave = EXCLUDED.is_leave,
                     priorities = EXCLUDED.priorities,
                     sessions = EXCLUDED.sessions,
@@ -241,35 +445,44 @@ class DatabaseManager:
                     next_plan = EXCLUDED.next_plan,
                     updated_at = EXCLUDED.updated_at;
                 """,
-                (d_str, rm_name, leave_int, prio, sess, contrib, plan, now_str),
+                (team_id, d_str, member_name, leave_int, prio, sess, contrib, plan, now_str),
             )
 
-            cur.execute("SELECT rm_name FROM team_members WHERE is_active = 1;")
-            active_rms = {r["rm_name"] for r in cur.fetchall()}
+            cur.execute(
+                f"SELECT member_name FROM portal_members WHERE team_id = {p} AND is_active = 1;",
+                (team_id,),
+            )
+            active_members = {r["member_name"] for r in cur.fetchall()}
 
-            cur.execute(f"SELECT rm_name FROM daily_updates WHERE report_date = {p};", (d_str,))
-            submitted_rms = {r["rm_name"] for r in cur.fetchall()}
+            cur.execute(
+                f"SELECT member_name FROM portal_updates WHERE team_id = {p} AND report_date = {p};",
+                (team_id, d_str),
+            )
+            submitted_members = {r["member_name"] for r in cur.fetchall()}
 
-            completed_active = len(active_rms & submitted_rms)
-            total_active = len(active_rms)
+            completed_active = len(active_members & submitted_members)
+            total_active = len(active_members)
 
-            if total_active > 0 and active_rms.issubset(submitted_rms):
-                cur.execute(f"SELECT status FROM dispatch_log WHERE report_date = {p};", (d_str,))
+            if total_active > 0 and active_members.issubset(submitted_members):
+                cur.execute(
+                    f"SELECT status FROM portal_dispatch_log WHERE team_id = {p} AND report_date = {p};",
+                    (team_id, d_str),
+                )
                 log_row = cur.fetchone()
                 curr_status = log_row["status"] if log_row else None
 
                 if curr_status not in ("SENT", "PENDING"):
                     cur.execute(
                         f"""
-                        INSERT INTO dispatch_log (report_date, status, triggered_by, sent_at, details)
-                        VALUES ({p}, 'PENDING', {p}, {p}, 'Auto-triggered by final team submission')
-                        ON CONFLICT (report_date) DO UPDATE SET
+                        INSERT INTO portal_dispatch_log (team_id, report_date, status, triggered_by, sent_at, details)
+                        VALUES ({p}, {p}, 'PENDING', {p}, {p}, 'Auto-triggered by final team submission')
+                        ON CONFLICT (team_id, report_date) DO UPDATE SET
                             status = 'PENDING',
                             triggered_by = EXCLUDED.triggered_by,
                             sent_at = EXCLUDED.sent_at,
                             details = EXCLUDED.details;
                         """,
-                        (d_str, rm_name, now_str),
+                        (team_id, d_str, member_name, now_str),
                     )
                     should_dispatch = True
 
@@ -277,6 +490,7 @@ class DatabaseManager:
 
     def finalize_dispatch_log(
         self,
+        team_id: str,
         target_date: date,
         status: str,
         triggered_by: str,
@@ -288,13 +502,13 @@ class DatabaseManager:
         with self.transaction(write_lock=True) as cur:
             cur.execute(
                 f"""
-                INSERT INTO dispatch_log (report_date, status, triggered_by, sent_at, details)
-                VALUES ({p}, {p}, {p}, {p}, {p})
-                ON CONFLICT (report_date) DO UPDATE SET
+                INSERT INTO portal_dispatch_log (team_id, report_date, status, triggered_by, sent_at, details)
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, report_date) DO UPDATE SET
                     status = EXCLUDED.status,
                     triggered_by = EXCLUDED.triggered_by,
                     sent_at = EXCLUDED.sent_at,
                     details = EXCLUDED.details;
                 """,
-                (d_str, status, triggered_by, now_str, details),
+                (team_id, d_str, status, triggered_by, now_str, details),
             )
