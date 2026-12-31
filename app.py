@@ -589,7 +589,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
 
           <div class="headline-wrap">
             <h1 id="greetingTitle">Daily Update Portal</h1>
-            <p>Unified STEM Educator, RM &amp; Associate Manager sync — instant Google Chat snapshots.</p>
           </div>
 
           <div class="meta-strip">
