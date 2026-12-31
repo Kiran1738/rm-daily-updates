@@ -1,18 +1,23 @@
 """
-Snapshot Generator (PNG + Excel) and Strictly Isolated Notification Dispatcher (V2).
-- Core RM Team ("RM"): Sends to Associate Manager (MANAGER_EMAIL + CC_EMAILS + GCHAT_WEBHOOK_URL).
-- Educator Teams ("EDUCATOR"): Sends STRICTLY to that specific RM's email/webhook ONLY
-  (ignores Associate Manager, global CC_EMAILS, and other RMs).
+Snapshot Generator (PNG + Excel) and Google Chat Visual Snapshot / Email Dispatcher (V3).
+- Supports "Google Chat Snapshot Only" mode (eliminating inbox clutter) as well as Email or Both.
+- Uploads the generated PNG snapshot via ImgBB API (if IMGBB_API_KEY is set) to embed the actual
+  visual PNG table inline inside a Google Chat `cardsV2` Image card, with graceful rich-card fallback.
+- Enforces strict recipient isolation:
+    * RM Board -> Associate Manager's GChat Space / Email ONLY.
+    * Educator Board -> Respective RM's GChat Space / Email ONLY (excluded from Associate Manager & other RMs).
 """
 
 from __future__ import annotations
 
+import base64
 import html
 import io
 import json
 import re
 import smtplib
 import textwrap
+import urllib.parse
 import urllib.request
 from datetime import date, datetime
 from email.message import EmailMessage
@@ -87,6 +92,7 @@ def generate_snapshot_png(
     updates_by_member: dict[str, dict],
     team_meta: dict | None = None,
 ) -> bytes:
+    """Renders a crisp, executive-ready PNG snapshot image."""
     title_prefix, role_noun, _ = _team_labels(team_meta)
 
     font_title = _load_font(24, bold=True)
@@ -357,21 +363,154 @@ def build_matrix_html(
     """
 
 
+def upload_png_for_gchat(
+    png_bytes: bytes,
+    filename_stem: str,
+    imgbb_api_key: str,
+    expiration_seconds: int = 2592000,
+) -> tuple[str | None, str | None]:
+    """Uploads the PNG snapshot to ImgBB CDN to get an HTTPS imageUrl for Google Chat cardsV2."""
+    key = (imgbb_api_key or "").strip()
+    if not key:
+        return None, None
+
+    try:
+        b64_img = base64.b64encode(png_bytes).decode("ascii")
+        form_data: dict[str, str] = {
+            "key": key,
+            "image": b64_img,
+            "name": filename_stem,
+        }
+        if expiration_seconds and expiration_seconds >= 60:
+            form_data["expiration"] = str(expiration_seconds)
+
+        encoded = urllib.parse.urlencode(form_data).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.imgbb.com/1/upload",
+            data=encoded,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        img_url = body.get("data", {}).get("url") or body.get("data", {}).get("display_url")
+        if img_url:
+            return str(img_url), None
+        return None, "ImgBB response did not include an image URL."
+    except Exception as exc:
+        return None, f"Image host upload error: {exc}"
+
+
+def build_gchat_card_payload(
+    title_prefix: str,
+    role_noun: str,
+    report_date: date,
+    team_names: list[str],
+    updates_by_member: dict[str, dict],
+    triggered_by: str,
+    snapshot_image_url: str | None,
+    portal_link: str | None,
+) -> dict:
+    """Builds a Google Chat `cardsV2` message embedding the inline PNG snapshot image."""
+    date_label = report_date.strftime("%d %b %Y (%A)")
+    done_cnt = sum(1 for m in team_names if m in updates_by_member)
+    subtitle = f"{done_cnt}/{len(team_names)} {role_noun} Completed • Final entry by {triggered_by}"
+
+    widgets: list[dict] = []
+
+    if snapshot_image_url:
+        widgets.append(
+            {
+                "image": {
+                    "imageUrl": snapshot_image_url,
+                    "altText": f"{title_prefix} — {date_label}",
+                    "onClick": {"openLink": {"url": snapshot_image_url}},
+                }
+            }
+        )
+    else:
+        summary_lines = []
+        for m in team_names:
+            entry = updates_by_member.get(m)
+            if not entry:
+                summary_lines.append(f"⏳ <b>{html.escape(m)}</b>: <i>Pending</i>")
+            elif entry.get("is_leave"):
+                summary_lines.append(f"🏖️ <b>{html.escape(m)}</b>: <i>On Leave</i>")
+            else:
+                top_items = split_bullets(entry.get("priorities", ""))[:3]
+                joined = "; ".join(html.escape(x) for x in top_items) if top_items else "Submitted"
+                summary_lines.append(f"✅ <b>{html.escape(m)}</b>: {joined}")
+        widgets.append(
+            {
+                "textParagraph": {
+                    "text": "<br>".join(summary_lines)[:3500]
+                }
+            }
+        )
+
+    buttons: list[dict] = []
+    if snapshot_image_url:
+        buttons.append(
+            {
+                "text": "🔍 Open Full-Res Snapshot PNG",
+                "onClick": {"openLink": {"url": snapshot_image_url}},
+            }
+        )
+    if portal_link:
+        buttons.append(
+            {
+                "text": "📋 Open Update Portal",
+                "onClick": {"openLink": {"url": portal_link}},
+            }
+        )
+    if buttons:
+        widgets.append({"buttonList": {"buttons": buttons}})
+
+    section_hdr = (
+        "📸 Daily Update Snapshot (Click image to zoom / forward)"
+        if snapshot_image_url
+        else "📋 Daily Update Summary (Add IMGBB_API_KEY in Secrets for inline PNG image)"
+    )
+
+    return {
+        "text": f"✅ *{title_prefix} — {date_label}* ({done_cnt}/{len(team_names)} {role_noun} completed)",
+        "cardsV2": [
+            {
+                "cardId": f"snapshot-{report_date.isoformat()}",
+                "card": {
+                    "header": {
+                        "title": f"{title_prefix} — {report_date.strftime('%d %b %Y')}",
+                        "subtitle": subtitle,
+                    },
+                    "sections": [
+                        {
+                            "header": section_hdr,
+                            "widgets": widgets,
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+
 def resolve_isolated_recipients(config: dict, team_meta: dict) -> tuple[str, str, str]:
-    """
-    STRICT RECIPIENT ISOLATION:
-    - 'RM' board -> Associate Manager (MANAGER_EMAIL + global CC_EMAILS + global GCHAT_WEBHOOK_URL).
-    - 'EDUCATOR' board -> ONLY that specific RM's email & webhook (ignores Associate Manager & CC_EMAILS).
-    """
+    gchat_only_flag = str(config.get("GCHAT_ONLY") or "").strip().lower() in ("true", "1", "yes")
     is_rm_board = team_meta.get("team_type") == "RM"
+
     if is_rm_board:
+        webhook_url = (team_meta.get("webhook_url") or config.get("GCHAT_WEBHOOK_URL") or "").strip()
         to_email = (team_meta.get("recipient_email") or config.get("MANAGER_EMAIL") or "").strip()
         cc_emails = (config.get("CC_EMAILS") or "").strip()
-        webhook_url = (team_meta.get("webhook_url") or config.get("GCHAT_WEBHOOK_URL") or "").strip()
     else:
+        webhook_url = (team_meta.get("webhook_url") or "").strip()
         to_email = (team_meta.get("recipient_email") or "").strip()
         cc_emails = ""
-        webhook_url = (team_meta.get("webhook_url") or "").strip()
+
+    if gchat_only_flag and webhook_url:
+        to_email = ""
+        cc_emails = ""
+
     return to_email, cc_emails, webhook_url
 
 
@@ -386,121 +525,135 @@ def dispatch_notifications(
     title_prefix, role_noun, file_prefix = _team_labels(team_meta)
     to_email, cc_emails, webhook_url = resolve_isolated_recipients(config, team_meta)
 
-    smtp_user = (config.get("SMTP_USER") or "").strip()
-    smtp_pass = (config.get("SMTP_PASSWORD") or "").strip()
-    smtp_host = (config.get("SMTP_HOST") or "smtp.gmail.com").strip()
-    smtp_port = int(config.get("SMTP_PORT") or 465)
-
-    if not to_email and not webhook_url:
-        owner = team_meta.get("owner_rm") or "this RM"
+    if not webhook_url and not to_email:
+        owner = "Associate Manager" if team_meta.get("team_type") == "RM" else f"RM {team_meta.get('owner_rm', '')}"
         return (
             False,
-            f"No email address configured for RM {owner} yet. Add {owner}'s email in Team Controls and click Send Now.",
+            f"No Google Chat Webhook (or email) configured for {owner} yet. Paste a Google Chat Webhook URL in Team Controls.",
         )
 
     channels_sent = []
     errors = []
 
     png_bytes = generate_snapshot_png(report_date, team_names, updates_by_member, team_meta)
-    xlsx_bytes = generate_excel_bytes(report_date, team_names, updates_by_member)
     date_str = report_date.isoformat()
     date_label = report_date.strftime("%d %b %Y (%A)")
-
-    if to_email and smtp_user and smtp_pass:
-        try:
-            msg = EmailMessage()
-            msg["Subject"] = (
-                f"{title_prefix} — {report_date.strftime('%d %b %Y')} "
-                f"(All {len(team_names)} {role_noun} Completed)"
-            )
-            msg["From"] = smtp_user
-            msg["To"] = to_email
-            if cc_emails:
-                msg["Cc"] = cc_emails
-
-            msg.set_content(
-                f"All active {role_noun} ({', '.join(team_names)}) have completed their daily updates for {date_str}.\n"
-                f"Final update submitted by: {triggered_by}.\n\n"
-                f"The high-resolution PNG snapshot and Excel sheet are attached."
-            )
-            email_html = f"""
-            <div style="font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;max-width:1250px;">
-              <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}</h2>
-              <p style="margin-top:0;color:#475569;font-size:14px;">
-                All <strong>{len(team_names)}</strong> active {html.escape(role_noun)} have submitted their daily updates
-                (final entry by <strong>{html.escape(triggered_by)}</strong>).
-                The high-resolution <strong>PNG snapshot</strong> and Excel report are attached.
-              </p>
-              {build_matrix_html(team_names, updates_by_member)}
-            </div>
-            """
-            msg.add_alternative(email_html, subtype="html")
-            msg.add_attachment(
-                png_bytes,
-                maintype="image",
-                subtype="png",
-                filename=f"{file_prefix}_{date_str}.png",
-            )
-            msg.add_attachment(
-                xlsx_bytes,
-                maintype="application",
-                subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                filename=f"{file_prefix}_{date_str}.xlsx",
-            )
-
-            if smtp_port == 465:
-                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-            else:
-                with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
-                    server.starttls()
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-
-            channels_sent.append(f"Email ({to_email})")
-        except Exception as exc:
-            errors.append(f"Email error: {exc}")
-    elif to_email and not (smtp_user and smtp_pass):
-        errors.append("SMTP_USER / SMTP_PASSWORD missing in Streamlit Secrets.")
-
     app_url = (config.get("APP_URL") or "").strip().rstrip("/")
-    if webhook_url:
-        try:
-            lines = [
-                f"*✅ {title_prefix} Completed — {date_label}*",
-                f"Final update submitted by *{triggered_by}* ({len(team_names)}/{len(team_names)} {role_noun} done).",
-                "",
-            ]
-            for m in team_names:
-                entry = updates_by_member.get(m, {})
-                if entry.get("is_leave"):
-                    lines.append(f"• *{m}*: _On Leave_")
-                else:
-                    top_items = split_bullets(entry.get("priorities", ""))[:3]
-                    summary = "; ".join(top_items) if top_items else "Submitted"
-                    lines.append(f"• *{m}*: {summary}")
-            if app_url:
-                team_link = f"{app_url}/?team={team_meta.get('team_id', 'rm_team')}"
-                lines.append(f"\n🔗 <{team_link}|Open Team Board & Download Snapshot PNG>")
+    team_id = team_meta.get("team_id", "rm_team")
+    portal_link = f"{app_url}/?team={team_id}" if app_url else None
 
-            payload = json.dumps({"text": "\n".join(lines)}).encode("utf-8")
+    # 1. Google Chat Snapshot Card Delivery
+    if webhook_url:
+        imgbb_key = (config.get("IMGBB_API_KEY") or "").strip()
+        try:
+            exp_sec = int(config.get("IMGBB_EXPIRATION_SECONDS") or 2592000)
+        except ValueError:
+            exp_sec = 2592000
+
+        snap_url, upload_err = upload_png_for_gchat(
+            png_bytes=png_bytes,
+            filename_stem=f"{file_prefix}_{date_str}",
+            imgbb_api_key=imgbb_key,
+            expiration_seconds=exp_sec,
+        )
+        if upload_err:
+            errors.append(upload_err)
+
+        card_payload = build_gchat_card_payload(
+            title_prefix=title_prefix,
+            role_noun=role_noun,
+            report_date=report_date,
+            team_names=team_names,
+            updates_by_member=updates_by_member,
+            triggered_by=triggered_by,
+            snapshot_image_url=snap_url,
+            portal_link=portal_link,
+        )
+
+        try:
+            payload_bytes = json.dumps(card_payload).encode("utf-8")
             req = urllib.request.Request(
                 webhook_url,
-                data=payload,
+                data=payload_bytes,
                 headers={"Content-Type": "application/json; charset=UTF-8"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if 200 <= resp.status < 300:
-                    channels_sent.append("Google Chat")
+                    mode_tag = "Google Chat (Inline PNG Snapshot)" if snap_url else "Google Chat (Summary Card)"
+                    channels_sent.append(mode_tag)
                 else:
-                    errors.append(f"Webhook HTTP {resp.status}")
+                    errors.append(f"Google Chat HTTP {resp.status}")
         except Exception as exc:
-            errors.append(f"Webhook error: {exc}")
+            errors.append(f"Google Chat webhook error: {exc}")
+
+    # 2. Optional Email Delivery (Skipped when MANAGER_EMAIL / RM Email is blank or GCHAT_ONLY="true")
+    smtp_user = (config.get("SMTP_USER") or "").strip()
+    smtp_pass = (config.get("SMTP_PASSWORD") or "").strip()
+    smtp_host = (config.get("SMTP_HOST") or "smtp.gmail.com").strip()
+    smtp_port = int(config.get("SMTP_PORT") or 465)
+
+    if to_email:
+        if smtp_user and smtp_pass:
+            try:
+                xlsx_bytes = generate_excel_bytes(report_date, team_names, updates_by_member)
+                msg = EmailMessage()
+                msg["Subject"] = (
+                    f"{title_prefix} — {report_date.strftime('%d %b %Y')} "
+                    f"(All {len(team_names)} {role_noun} Completed)"
+                )
+                msg["From"] = smtp_user
+                msg["To"] = to_email
+                if cc_emails:
+                    msg["Cc"] = cc_emails
+
+                msg.set_content(
+                    f"All active {role_noun} ({', '.join(team_names)}) have completed their daily updates for {date_str}.\n"
+                    f"Final update submitted by: {triggered_by}.\n\n"
+                    f"The high-resolution PNG snapshot and Excel sheet are attached."
+                )
+                email_html = f"""
+                <div style="font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;max-width:1250px;">
+                  <h2 style="margin-bottom:4px;color:#0f172a;">{html.escape(title_prefix)} — {date_label}</h2>
+                  <p style="margin-top:0;color:#475569;font-size:14px;">
+                    All <strong>{len(team_names)}</strong> active {html.escape(role_noun)} have submitted their daily updates
+                    (final entry by <strong>{html.escape(triggered_by)}</strong>).
+                  </p>
+                  {build_matrix_html(team_names, updates_by_member)}
+                </div>
+                """
+                msg.add_alternative(email_html, subtype="html")
+                msg.add_attachment(
+                    png_bytes,
+                    maintype="image",
+                    subtype="png",
+                    filename=f"{file_prefix}_{date_str}.png",
+                )
+                msg.add_attachment(
+                    xlsx_bytes,
+                    maintype="application",
+                    subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    filename=f"{file_prefix}_{date_str}.xlsx",
+                )
+
+                if smtp_port == 465:
+                    with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
+                        server.login(smtp_user, smtp_pass)
+                        server.send_message(msg)
+                else:
+                    with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+                        server.starttls()
+                        server.login(smtp_user, smtp_pass)
+                        server.send_message(msg)
+
+                channels_sent.append(f"Email ({to_email})")
+            except Exception as exc:
+                errors.append(f"Email error: {exc}")
+        else:
+            errors.append("Email set, but SMTP_USER / SMTP_PASSWORD missing in Secrets.")
 
     if channels_sent and not errors:
-        return True, f"Sent strictly to {', '.join(channels_sent)}"
+        return True, f"Sent via {', '.join(channels_sent)}"
     if channels_sent and errors:
-        return True, f"Sent to {', '.join(channels_sent)} (Warnings: {'; '.join(errors)})"
+        return True, f"Sent via {', '.join(channels_sent)} (Note: {'; '.join(errors)})"
     return False, "; ".join(errors) or "Dispatch failed."
