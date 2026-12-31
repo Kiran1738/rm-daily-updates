@@ -1,7 +1,7 @@
 """
 Daily Update Portal (V4 — Single Main Link & Role-Isolated Access)
 1. ONE single link for everyone (Associate Manager, RMs, and Educators) — no separate URLs needed.
-2. Educators see ONLY their own daily update form (zero access to other tabs, RM updates, or other RMs' educators).
+2. Educators see ONLY their own daily update form (no access to other tabs, RM updates, or other RMs' educators).
 3. All 4 update boxes are normal text boxes (nothing marked mandatory or optional) with tailored `e.g.` examples.
 4. Same-day edits after team completion automatically re-trigger an updated snapshot (`[Updated #2]`, `#3`...).
 """
@@ -63,7 +63,6 @@ def get_db() -> DatabaseManager:
 
 db = get_db()
 
-# Clear any legacy query parameters so everyone stays on the single clean main link
 if st.query_params:
     st.query_params.clear()
 
@@ -164,7 +163,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Tailored `e.g.` guides for the 4 normal text boxes (nothing marked mandatory or optional)
 EXAMPLES_BY_ROLE = {
     "RM": {
         "priorities": (
@@ -219,9 +217,6 @@ EXAMPLES_BY_ROLE = {
 }
 
 
-# ---------------------------------------------------------------------------
-# REUSABLE COMPONENT: 4-CATEGORY DAILY UPDATE FORM
-# ---------------------------------------------------------------------------
 def render_update_form(
     team_id: str,
     team_meta: dict,
@@ -381,9 +376,6 @@ def render_update_form(
         st.rerun()
 
 
-# ---------------------------------------------------------------------------
-# REUSABLE COMPONENT: TEAM STATUS STRIP & SNAPSHOT BOARD
-# ---------------------------------------------------------------------------
 def render_status_strip(
     team_id: str,
     role_singular: str,
@@ -481,7 +473,7 @@ def render_board_view(
         )
     with c3:
         st.caption(
-            f"🔒 Automatic snapshots for this board deliver strictly to **{recipient_label}** — "
+            f"🔒 Automatic snapshots for this board deliver only to **{recipient_label}** — "
             f"and re-send automatically if anyone updates an entry later on the same day."
         )
 
@@ -491,9 +483,6 @@ def render_board_view(
             st.image(png_bytes, use_container_width=True)
 
 
-# ---------------------------------------------------------------------------
-# SINGLE MAIN LINK SIGN-IN GATE
-# ---------------------------------------------------------------------------
 def render_login_screen() -> None:
     _, center_col, _ = st.columns([1.0, 2.1, 1.0])
     with center_col:
@@ -515,7 +504,6 @@ def render_login_screen() -> None:
 
         active_rms = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
 
-        # 1. EDUCATOR SIGN-IN
         if role_choice == "🎓 Educator":
             if not active_rms:
                 st.warning("No active RMs found. Please ask the Associate Manager to configure the RM roster.")
@@ -573,7 +561,6 @@ def render_login_screen() -> None:
                     else:
                         st.error(f"Incorrect PIN. (If you forgot it, ask RM {chosen_rm} to reset your PIN.)")
 
-        # 2. RM SIGN-IN
         elif role_choice == "👔 RM":
             if not active_rms:
                 st.warning("No active RMs configured yet.")
@@ -622,7 +609,6 @@ def render_login_screen() -> None:
                     else:
                         st.error("Incorrect RM PIN. (Ask the Associate Manager if you need a PIN reset.)")
 
-        # 3. ASSOCIATE MANAGER SIGN-IN
         else:
             with st.form("mgr_login_form"):
                 mgr_pin_in = st.text_input("Enter Associate Manager PIN", type="password")
@@ -635,9 +621,7 @@ def render_login_screen() -> None:
                     st.error("Incorrect Associate Manager PIN.")
 
 
-# ===========================================================================
-# MAIN ROUTER: ENFORCE STRICT ROLE-BASED VIEW
-# ===========================================================================
+# MAIN ROUTER
 auth = st.session_state.get("auth")
 
 if not auth:
@@ -660,9 +644,7 @@ with top_out_col:
         st.session_state.pop("_active_form_key", None)
         st.rerun()
 
-# ---------------------------------------------------------------------------
-# VIEW 1: EDUCATOR VIEW (SINGLE FORM ONLY — NO OTHER TABS OR OTHER TEAMS!)
-# ---------------------------------------------------------------------------
+# VIEW 1: EDUCATOR VIEW (SINGLE FORM ONLY — NO EXTRA TABS OR OTHER TEAMS)
 if auth["role"] == "EDUCATOR":
     edu_name = auth["member_name"]
     owner_rm = auth["owner_rm"]
@@ -692,9 +674,7 @@ if auth["role"] == "EDUCATOR":
         recipient_label=f"RM {owner_rm}",
     )
 
-# ---------------------------------------------------------------------------
 # VIEW 2: RM VIEW (OWN RM UPDATE + RM BOARD + ONLY THIS RM'S EDUCATORS)
-# ---------------------------------------------------------------------------
 elif auth["role"] == "RM":
     rm_name = auth["member_name"]
     edu_team_id = auth["edu_team_id"]
@@ -744,8 +724,8 @@ elif auth["role"] == "RM":
     with t_my_edu_board:
         if not edu_team_meta["webhook_url"].strip() and not edu_team_meta["recipient_email"].strip():
             st.warning(
-                f"⚙️ Paste your **Google Chat Webhook URL** (or email) in the **⚙️ Manage My Educators** tab "
-                f"so your Educators' snapshot arrives automatically!"
+                "⚙️ Paste your **Google Chat Webhook URL** (or email) in the **⚙️ Manage My Educators** tab "
+                "so your Educators' snapshot arrives automatically!"
             )
         edu_active, edu_updates, _ = render_status_strip(
             edu_team_id, "Educator", "Educators", f"RM {rm_name}", selected_date
@@ -756,11 +736,8 @@ elif auth["role"] == "RM":
             render_board_view(edu_team_meta, edu_active, edu_updates, selected_date, f"RM {rm_name}")
 
     with t_my_edu_cfg:
-        edu_active, edu_updates, edu_pending = (
-            [m["member_name"] for m in db.get_team_roster(edu_team_id, active_only=True)],
-            db.get_updates_for_date(edu_team_id, selected_date),
-            [],
-        )
+        edu_active = [m["member_name"] for m in db.get_team_roster(edu_team_id, active_only=True)]
+        edu_updates = db.get_updates_for_date(edu_team_id, selected_date)
         edu_pending = [m for m in edu_active if m not in edu_updates]
 
         col_cfg1, col_cfg2 = st.columns(2)
@@ -768,7 +745,7 @@ elif auth["role"] == "RM":
             st.markdown(f"#### 📨 {rm_name}'s Snapshot Delivery Settings")
             with st.form(f"rm_delivery_cfg_{edu_team_id}"):
                 wh_in = st.text_input(
-                    "Private Google Chat Space Webhook URL (Recommended — Zero Inbox Clutter)",
+                    "Private Google Chat Space Webhook URL (Recommended)",
                     value=edu_team_meta["webhook_url"],
                     placeholder="https://chat.googleapis.com/v1/spaces/...",
                 )
@@ -887,9 +864,7 @@ elif auth["role"] == "RM":
                     else:
                         st.warning("PIN must be ≥4 chars.")
 
-# ---------------------------------------------------------------------------
-# VIEW 3: ASSOCIATE MANAGER VIEW (RM BOARD & CEO SNAPSHOT + ADMIN CONTROLS)
-# ---------------------------------------------------------------------------
+# VIEW 3: ASSOCIATE MANAGER VIEW
 elif auth["role"] == "MANAGER":
     rm_team_meta = db.get_team(RM_TEAM_ID)
 
@@ -915,7 +890,7 @@ elif auth["role"] == "MANAGER":
     )
 
     with tab_mgr_board:
-        rm_active, rm_updates, rm_pending = render_status_strip(
+        rm_active, rm_updates, _ = render_status_strip(
             RM_TEAM_ID, "RM", "RMs", "Associate Manager", selected_date
         )
         render_board_view(rm_team_meta, rm_active, rm_updates, selected_date, "Associate Manager")
