@@ -5,7 +5,7 @@ Key V4 Capabilities:
   2. Automatic Re-Trigger on Same-Day Edits: Once all active members of a team have submitted for
      the day, any subsequent edit/update by a member on that day automatically triggers a fresh
      updated snapshot (tracking revision_count: #1, #2, #3...).
-  3. Zero-Downtime Auto-Migration from V1, V2, and V3 schemas on both SQLite and Neon PostgreSQL.
+  3. Automatic schema migration from V1, V2, and V3 tables on both SQLite and Neon PostgreSQL.
 """
 
 from __future__ import annotations
@@ -116,7 +116,6 @@ class DatabaseManager:
     def _init_and_migrate_schema(self) -> None:
         p = self.ph
         with self.transaction(write_lock=True) as cur:
-            # 1. Core tables
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS portal_teams (
@@ -173,13 +172,13 @@ class DatabaseManager:
                 """
             )
 
-            # 2. Safe V2/V3 -> V4 column upgrades
+            # V2/V3 -> V4 column upgrades
             if not self._column_exists(cur, "portal_members", "member_pin"):
                 cur.execute("ALTER TABLE portal_members ADD COLUMN member_pin TEXT NOT NULL DEFAULT '';")
             if not self._column_exists(cur, "portal_dispatch_log", "revision_count"):
                 cur.execute("ALTER TABLE portal_dispatch_log ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 1;")
 
-            # 3. V1 -> V4 migration if portal_teams is empty
+            # V1 -> V4 migration if portal_teams is empty
             cur.execute(f"SELECT team_id FROM portal_teams WHERE team_id = {p};", (RM_TEAM_ID,))
             if not cur.fetchone():
                 cur.execute(
@@ -260,13 +259,12 @@ class DatabaseManager:
                             ),
                         )
 
-            # 4. Ensure every RM has a corresponding Educator Team and sync legacy team_pin -> member_pin
+            # Ensure every RM has an Educator Team and sync legacy team_pin -> member_pin
             cur.execute(
                 f"SELECT member_name, member_pin FROM portal_members WHERE team_id = {p} ORDER BY display_order ASC;",
                 (RM_TEAM_ID,),
             )
-            rm_rows = cur.fetchall()
-            for r in rm_rows:
+            for r in cur.fetchall():
                 rm_name = r["member_name"]
                 rm_member_pin = (r["member_pin"] or "").strip()
                 edu_id = make_edu_team_id(rm_name)
@@ -278,7 +276,6 @@ class DatabaseManager:
                     """,
                     (edu_id, f"{rm_name}'s Educators", rm_name),
                 )
-                # If RM previously set team_pin in V2/V3, sync it so RM login works seamlessly
                 cur.execute(f"SELECT team_pin FROM portal_teams WHERE team_id = {p};", (edu_id,))
                 t_row = cur.fetchone()
                 t_pin = (t_row["team_pin"] or "").strip() if t_row else ""
@@ -288,9 +285,6 @@ class DatabaseManager:
                         (t_pin, RM_TEAM_ID, rm_name),
                     )
 
-    # ------------------------------------------------------------------
-    # Authentication & PIN Management (Single Main Link)
-    # ------------------------------------------------------------------
     def get_member_record(self, team_id: str, member_name: str) -> dict | None:
         p = self.ph
         with self.transaction() as cur:
@@ -328,9 +322,6 @@ class DatabaseManager:
                     (clean_pin, edu_id),
                 )
 
-    # ------------------------------------------------------------------
-    # Team & Roster Management
-    # ------------------------------------------------------------------
     def list_teams(self, include_inactive_rm_teams: bool = False) -> list[dict]:
         p = self.ph
         with self.transaction() as cur:
@@ -458,9 +449,6 @@ class DatabaseManager:
                 )
         return True
 
-    # ------------------------------------------------------------------
-    # Daily Updates & Same-Day Change Re-Trigger Engine
-    # ------------------------------------------------------------------
     def get_updates_for_date(self, team_id: str, target_date: date) -> dict[str, dict]:
         p = self.ph
         d_str = target_date.isoformat()
@@ -518,12 +506,9 @@ class DatabaseManager:
         next_plan: str,
     ) -> tuple[bool, int, int, int, bool]:
         """
-        Atomically upserts a member's daily update inside `team_id`.
-        Trigger rules:
-          1. Waits until ALL active members of `team_id` have submitted for `target_date`.
-          2. First time 100% completion is reached -> triggers Revision #1.
-          3. If 100% completion was ALREADY reached (`SENT`) and any member edits/changes
-             their update on the same day -> triggers AGAIN with incremented `revision_count` (#2, #3...)!
+        Atomically saves a member's update and determines whether to trigger snapshot delivery:
+          - Initial trigger fires when all active members of `team_id` have submitted (Revision #1).
+          - Subsequent edits on the same day after `SENT` automatically re-trigger (Revision #2, #3...).
         Returns: (should_dispatch, completed_active, total_active, revision_number, data_changed)
         """
         p = self.ph
@@ -619,7 +604,6 @@ class DatabaseManager:
                     )
                     should_dispatch = True
                 elif curr_status == "SENT" and data_changed:
-                    # Re-trigger when a member modifies their update after 100% completion!
                     revision_number = curr_rev + 1
                     cur.execute(
                         f"""
