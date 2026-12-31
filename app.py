@@ -1,14 +1,19 @@
 """
-CognoSpace Daily Update Portal (V5.1 — High-Contrast Brand Plaque, Clean Hero & Today-Locked Educator View)
-Key Highlights:
-  1. Permanent Logo Contrast Fix: Auto-trims transparent padding on `cognospace_logo.png` / `logo.png` and
-     mounts the logo inside a crisp `#FFFFFF` rounded brand plaque so dark charcoal ("Space®" /
-     "Experiential Learning") and orange ("Cogno") stay sharp in both Dark Mode and Light Mode.
-  2. Clean Interactive Hero: Removes the bottom-right interaction hint caption while keeping
-     the smooth interactive orbital canvas and live IST clock.
-  3. Date Integrity: Blocks future dates across all roles, and locks Educators to Today's IST date only
-     (while RMs and Associate Manager retain past-date calendar lookup).
-  4. Cache Self-Healing + Single Main Link + Role-Scoped Views + Same-Day Edit Re-Trigger (`#2`, `#3`...).
+CognoSpace Daily Update Portal (V6 — High-Speed Pooled/Cached Engine, JS Orbital Loader & Resignation Delete Flow)
+Key V6 Upgrades:
+  1. Fast Loading Architecture:
+     - Uses single-round-trip batched DB reads (`get_login_directory`, `get_team_dashboard_bundle`) over
+       persistent pooled connections.
+     - `@st.cache_data` caches cropped logo encoding and PNG/Excel snapshot rendering so tab switches and
+       form edits avoid redundant image/workbook CPU work.
+     - `@st.fragment` isolates interactive sign-in dropdown switches so the hero canvas doesn't reload on every click.
+  2. Interactive JavaScript Orbital Loading Animation:
+     - Injects a theme-adaptive top laser progress bar + translucent CognoSpace dual-ring orbital loader into the
+       app viewport during initial boot and whenever network/database/snapshot tasks run.
+  3. Safe Resignation / Deletion Modals (`@st.dialog`):
+     - RMs can permanently delete resigned Educators (with confirmation + optional history retention).
+     - Associate Manager can permanently delete resigned RMs and seamlessly reassign their Educators (with PINs
+       and history) to another active RM in one click.
 """
 
 from __future__ import annotations
@@ -44,6 +49,10 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+# Graceful decorator fallbacks in case an older local Streamlit (<1.37) is used
+_fragment_decorator = getattr(st, "fragment", lambda fn: fn)
+_has_dialog = hasattr(st, "dialog")
+
 
 def get_secret(key: str, default: str = "") -> str:
     try:
@@ -53,6 +62,7 @@ def get_secret(key: str, default: str = "") -> str:
         return default
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def get_notification_config() -> dict:
     keys = [
         "SMTP_HOST",
@@ -70,19 +80,24 @@ def get_notification_config() -> dict:
     return {k: get_secret(k) for k in keys}
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def _create_cached_db(db_url: str, schema_ver: str) -> DatabaseManager:
     return DatabaseManager(db_url)
 
 
 def get_db() -> DatabaseManager:
     """
-    Self-healing DB loader: if Streamlit Cloud hot-reloads `app.py` while an older
-    `DatabaseManager` instance is cached in memory, clears cache and reloads `database.py`.
+    Self-healing DB loader: clears stale `@st.cache_resource` objects automatically
+    if Streamlit Cloud hot-reloads `app.py` after a GitHub commit.
     """
     db_url = get_secret("DATABASE_URL", "rm_updates.db")
     instance = _create_cached_db(db_url, SCHEMA_VERSION)
-    required_methods = ("get_member_record", "set_member_pin", "save_update_and_check_trigger")
+    required_methods = (
+        "get_login_directory",
+        "get_team_dashboard_bundle",
+        "delete_team_member",
+        "delete_rm_member",
+    )
     if not all(hasattr(instance, m) for m in required_methods):
         st.cache_resource.clear()
         importlib.reload(db_module)
@@ -97,13 +112,11 @@ if st.query_params:
     st.query_params.clear()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def resolve_logo_src() -> str:
     """
-    Returns an HTTPS URL or base64 data URI if a custom CognoSpace logo is provided via:
-      1. `LOGO_URL` in Streamlit Secrets, OR
-      2. `cognospace_logo.png` / `logo.png` / `assets/logo.png` in the repository.
-    For raster images, automatically trims transparent outer padding so the logo fills
-    its crisp white brand plaque cleanly.
+    Cached logo loader: trims transparent margins and base64-encodes `cognospace_logo.png` / `logo.png`
+    once per hour in RAM instead of hitting disk + Pillow on every rerun.
     """
     secret_logo = get_secret("LOGO_URL", "").strip()
     if secret_logo.startswith(("http://", "https://", "data:image/")):
@@ -136,13 +149,278 @@ def resolve_logo_src() -> str:
     return ""
 
 
+@st.cache_data(max_entries=24, show_spinner=False)
+def build_cached_board_exports(
+    report_date_iso: str,
+    roster_tuple: tuple[str, ...],
+    updates_json: str,
+    team_meta_json: str,
+    revision_number: int,
+    triggered_by: str,
+) -> tuple[bytes, bytes, str]:
+    """
+    Caches PNG snapshot bytes, Excel workbook bytes, and HTML matrix table by content signature
+    so viewing tabs avoids re-running Pillow/openpyxl unless an update actually changed.
+    """
+    r_date = date.fromisoformat(report_date_iso)
+    roster_list = list(roster_tuple)
+    updates_dict = json.loads(updates_json)
+    team_meta = json.loads(team_meta_json)
+
+    png_bytes = generate_snapshot_png(
+        report_date=r_date,
+        team_names=roster_list,
+        updates_by_member=updates_dict,
+        team_meta=team_meta,
+        revision_number=revision_number,
+        triggered_by=triggered_by,
+    )
+    xlsx_bytes = generate_excel_bytes(r_date, roster_list, updates_dict)
+    matrix_html = build_matrix_html(roster_list, updates_dict, for_email=False)
+    return png_bytes, xlsx_bytes, matrix_html
+
+
+# ---------------------------------------------------------------------------
+# JAVASCRIPT ORBITAL LOADING OVERLAY & TOP PROGRESS BAR
+# ---------------------------------------------------------------------------
+def inject_js_loading_animation() -> None:
+    """
+    Mounts a lightweight JavaScript observer into the parent Streamlit window:
+    - Shows an instant glowing top progress bar whenever Streamlit starts a rerun or button action.
+    - Smoothly fades in a theme-adaptive CognoSpace dual-orbit spinner card on initial boot and on
+      any network operation lasting >165ms (e.g. GChat PNG upload or DB wake-up), with fail-safe auto-hide.
+    """
+    loader_script = """
+    <!DOCTYPE html>
+    <html><head><meta charset="utf-8"></head><body>
+    <script>
+      (function() {
+        try {
+          const pWin = window.parent;
+          const pDoc = pWin && pWin.document;
+          if (!pDoc || pDoc.getElementById("cs-orbital-loader-root")) return;
+
+          const style = pDoc.createElement("style");
+          style.id = "cs-orbital-loader-style";
+          style.textContent = `
+            #cs-top-bar {
+              position: fixed;
+              top: 0;
+              left: 0;
+              height: 3px;
+              width: 0%;
+              z-index: 999999;
+              background: linear-gradient(90deg, #f58220, #38bdf8, #2563eb, #f58220);
+              background-size: 200% 100%;
+              animation: csBarShimmer 1.2s linear infinite;
+              opacity: 0;
+              pointer-events: none;
+              transition: width 0.25s ease, opacity 0.2s ease;
+              box-shadow: 0 0 10px rgba(56, 189, 248, 0.65);
+            }
+            #cs-top-bar.active {
+              opacity: 1;
+              width: 82%;
+            }
+            @keyframes csBarShimmer {
+              0% { background-position: 0% 50%; }
+              100% { background-position: 200% 50%; }
+            }
+            #cs-orbital-loader-root {
+              position: fixed;
+              inset: 0;
+              z-index: 999998;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              background: rgba(15, 23, 42, 0.28);
+              backdrop-filter: blur(4px);
+              -webkit-backdrop-filter: blur(4px);
+              opacity: 0;
+              pointer-events: none;
+              transition: opacity 0.22s ease;
+              font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            }
+            #cs-orbital-loader-root.visible {
+              opacity: 1;
+            }
+            .cs-loader-card {
+              display: flex;
+              align-items: center;
+              gap: 15px;
+              padding: 14px 22px;
+              border-radius: 16px;
+              background: rgba(15, 23, 42, 0.9);
+              color: #f8fafc;
+              border: 1px solid rgba(56, 189, 248, 0.35);
+              box-shadow: 0 14px 34px rgba(2, 6, 23, 0.42);
+            }
+            .cs-loader-card.light {
+              background: rgba(255, 255, 255, 0.94);
+              color: #0f172a;
+              border: 1px solid rgba(37, 99, 235, 0.25);
+              box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14);
+            }
+            .cs-orbit-box {
+              position: relative;
+              width: 38px;
+              height: 38px;
+              flex-shrink: 0;
+            }
+            .cs-ring-outer {
+              position: absolute;
+              inset: 0;
+              border-radius: 50%;
+              border: 2.5px solid transparent;
+              border-top-color: #f58220;
+              border-right-color: #f58220;
+              animation: csSpinCw 0.85s cubic-bezier(0.5, 0.15, 0.5, 0.85) infinite;
+            }
+            .cs-ring-inner {
+              position: absolute;
+              inset: 6px;
+              border-radius: 50%;
+              border: 2.5px solid transparent;
+              border-bottom-color: #38bdf8;
+              border-left-color: #2563eb;
+              animation: csSpinCcw 0.7s linear infinite;
+            }
+            .cs-core-dot {
+              position: absolute;
+              inset: 14px;
+              border-radius: 50%;
+              background: linear-gradient(135deg, #f58220, #38bdf8);
+              animation: csCorePulse 1.1s ease-in-out infinite alternate;
+            }
+            @keyframes csSpinCw { to { transform: rotate(360deg); } }
+            @keyframes csSpinCcw { to { transform: rotate(-360deg); } }
+            @keyframes csCorePulse {
+              from { transform: scale(0.82); opacity: 0.75; }
+              to { transform: scale(1.12); opacity: 1; }
+            }
+            .cs-loader-title {
+              font-size: 0.9rem;
+              font-weight: 700;
+              letter-spacing: 0.01em;
+              margin: 0;
+            }
+            .cs-loader-sub {
+              font-size: 0.75rem;
+              opacity: 0.75;
+              margin: 2px 0 0 0;
+            }
+          `;
+          pDoc.head.appendChild(style);
+
+          const topBar = pDoc.createElement("div");
+          topBar.id = "cs-top-bar";
+          pDoc.body.appendChild(topBar);
+
+          const overlay = pDoc.createElement("div");
+          overlay.id = "cs-orbital-loader-root";
+          overlay.innerHTML = `
+            <div class="cs-loader-card" id="cs-loader-card">
+              <div class="cs-orbit-box">
+                <div class="cs-ring-outer"></div>
+                <div class="cs-ring-inner"></div>
+                <div class="cs-core-dot"></div>
+              </div>
+              <div>
+                <p class="cs-loader-title" id="cs-loader-msg">Syncing CognoSpace Portal...</p>
+                <p class="cs-loader-sub">Real-time workspace update</p>
+              </div>
+            </div>
+          `;
+          pDoc.body.appendChild(overlay);
+
+          function syncCardTheme() {
+            try {
+              const appEl = pDoc.querySelector('[data-testid="stAppViewContainer"]') || pDoc.body;
+              const bg = pWin.getComputedStyle(appEl).backgroundColor || "";
+              const m = bg.match(/\\d+/g);
+              if (m && m.length >= 3) {
+                const lum = 0.299 * (+m[0]) + 0.587 * (+m[1]) + 0.114 * (+m[2]);
+                const card = pDoc.getElementById("cs-loader-card");
+                if (card) card.className = "cs-loader-card" + (lum > 145 ? " light" : "");
+              }
+            } catch (e) {}
+          }
+
+          let showTimer = null;
+          let safetyTimer = null;
+          let isBusy = false;
+
+          function startLoading(labelText) {
+            syncCardTheme();
+            const msgEl = pDoc.getElementById("cs-loader-msg");
+            if (msgEl && labelText) msgEl.textContent = labelText;
+            topBar.classList.add("active");
+            if (isBusy) return;
+            isBusy = true;
+
+            clearTimeout(showTimer);
+            showTimer = setTimeout(() => {
+              if (isBusy) overlay.classList.add("visible");
+            }, 165);
+
+            clearTimeout(safetyTimer);
+            safetyTimer = setTimeout(stopLoading, 10000);
+          }
+
+          function stopLoading() {
+            isBusy = false;
+            clearTimeout(showTimer);
+            clearTimeout(safetyTimer);
+            overlay.classList.remove("visible");
+            topBar.style.width = "100%";
+            setTimeout(() => {
+              if (!isBusy) {
+                topBar.classList.remove("active");
+                topBar.style.width = "";
+              }
+            }, 220);
+          }
+
+          // Smooth initial boot splash (360ms)
+          syncCardTheme();
+          topBar.classList.add("active");
+          overlay.classList.add("visible");
+          setTimeout(stopLoading, 360);
+
+          // Trigger immediately when primary / submit buttons are clicked
+          pDoc.addEventListener("click", (ev) => {
+            const btn = ev.target && ev.target.closest && ev.target.closest("button");
+            if (!btn) return;
+            const txt = (btn.innerText || "").trim();
+            if (txt.includes("Save") || txt.includes("Send") || txt.includes("Sign In") || txt.includes("Set PIN") || txt.includes("Confirm")) {
+              startLoading(txt.includes("Save") || txt.includes("Send") ? "Saving & syncing snapshot..." : "Opening workspace...");
+            }
+          }, true);
+
+          // Watch Streamlit's internal running status indicator
+          const observer = new MutationObserver(() => {
+            const statusEl = pDoc.querySelector('[data-testid="stStatusWidget"]');
+            if (statusEl) {
+              if (!isBusy) startLoading("Syncing CognoSpace Portal...");
+            } else if (isBusy) {
+              stopLoading();
+            }
+          });
+          observer.observe(pDoc.body, { childList: true, subtree: true });
+        } catch (err) {}
+      })();
+    </script>
+    </body></html>
+    """
+    components.html(loader_script, height=0, scrolling=False)
+
+
 # ---------------------------------------------------------------------------
 # GLOBAL THEME-ADAPTIVE & DEVICE-RESPONSIVE CSS
 # ---------------------------------------------------------------------------
 st.markdown(
     """
     <style>
-      /* Prevent top clipping under Streamlit's header bar across devices */
       .block-container {
         padding-top: 2.9rem !important;
         padding-bottom: 2.6rem !important;
@@ -151,7 +429,6 @@ st.markdown(
         max-width: 1220px !important;
       }
 
-      /* Adaptive card surface for both Light & Dark themes */
       div[data-testid="stForm"] {
         background: var(--secondary-background-color);
         border: 1px solid rgba(148, 163, 184, 0.26);
@@ -160,11 +437,10 @@ st.markdown(
         box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
       }
 
-      /* Touch-friendly inputs & buttons across mobile, tablet, desktop */
       div[data-testid="stButton"] > button,
       div[data-testid="stFormSubmitButton"] > button,
       div[data-testid="stDownloadButton"] > button {
-        min-height: 2.75rem;
+        min-height: 2.65rem;
         border-radius: 11px;
         font-weight: 600;
         transition: transform 0.14s ease, box-shadow 0.14s ease;
@@ -186,7 +462,6 @@ st.markdown(
         flex-wrap: wrap !important;
       }
 
-      /* Smooth horizontal scrolling tabs on mobile phones */
       div[data-baseweb="tab-list"] {
         gap: 0.35rem;
         overflow-x: auto;
@@ -197,7 +472,6 @@ st.markdown(
         display: none;
       }
 
-      /* Theme-adaptive workspace header banner */
       .cs-workspace-bar {
         display: flex;
         align-items: center;
@@ -265,13 +539,12 @@ st.markdown(
         opacity: 0.76;
       }
 
-      /* Read-only Today badge for Educators (locked to Today IST) */
       .cs-today-lock {
         display: flex;
         align-items: center;
         justify-content: center;
         gap: 6px;
-        min-height: 2.75rem;
+        min-height: 2.65rem;
         padding: 0.45rem 0.9rem;
         border-radius: 11px;
         background: var(--secondary-background-color);
@@ -282,7 +555,6 @@ st.markdown(
         text-align: center;
       }
 
-      /* Theme-adaptive live completion pills */
       .pill-wrap {
         display: flex;
         flex-wrap: wrap;
@@ -313,7 +585,6 @@ st.markdown(
         opacity: 0.88;
       }
 
-      /* Theme-adaptive status banners */
       .status-banner {
         padding: 0.75rem 1rem;
         border-radius: 12px;
@@ -336,7 +607,6 @@ st.markdown(
         border: 1px solid rgba(245, 158, 11, 0.45);
       }
 
-      /* Mobile & Tablet Responsive Breakpoints */
       @media (max-width: 768px) {
         .block-container {
           padding-top: 2.4rem !important;
@@ -366,17 +636,111 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Mount the global JavaScript orbital loader observer
+inject_js_loading_animation()
+
+
+# ---------------------------------------------------------------------------
+# RESIGNATION / PERMANENT DELETE CONFIRMATION MODALS (`@st.dialog`)
+# ---------------------------------------------------------------------------
+def _render_delete_educator_body(edu_team_id: str, owner_rm: str, edu_name: str) -> None:
+    st.warning(
+        f"Remove **{edu_name}** from **{owner_rm}'s Educators**?\n\n"
+        f"• They will be removed immediately from the sign-in list and daily pending tracker.\n"
+        f"• Past daily snapshots remain intact unless you check the purge option below."
+    )
+    purge_hist = st.checkbox(
+        f"Also delete {edu_name}'s past historical update rows",
+        value=False,
+        key=f"dlg_purge_edu_{edu_team_id}_{edu_name}",
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("🗑️ Confirm Delete", type="primary", use_container_width=True, key=f"dlg_ok_edu_{edu_name}"):
+        db.delete_team_member(edu_team_id, edu_name, purge_history=purge_hist)
+        st.session_state.pop("pending_delete_edu", None)
+        st.toast(f"🗑️ Removed {edu_name} from {owner_rm}'s Educators.")
+        st.rerun()
+    if c2.button("Cancel", use_container_width=True, key=f"dlg_cancel_edu_{edu_name}"):
+        st.session_state.pop("pending_delete_edu", None)
+        st.rerun()
+
+
+def _render_delete_rm_body(rm_name: str) -> None:
+    edu_tid = make_edu_team_id(rm_name)
+    assigned_edus = db.get_team_roster(edu_tid, active_only=False)
+    other_rms = [
+        m["member_name"]
+        for m in db.get_team_roster(RM_TEAM_ID, active_only=True)
+        if m["member_name"] != rm_name
+    ]
+
+    st.warning(
+        f"Permanently remove RM **{rm_name}** from the portal?\n\n"
+        f"• **{rm_name}** will be removed from the RM roster and daily pending tracker."
+    )
+
+    transfer_choice = None
+    if assigned_edus:
+        edu_list_preview = ", ".join(m["member_name"] for m in assigned_edus)
+        st.info(
+            f"🎓 **{rm_name}** currently has **{len(assigned_edus)}** Educator(s): *{edu_list_preview}*."
+        )
+        options = [f"Transfer all to RM {r}" for r in other_rms] + [
+            "Do not transfer (delete their Educator roster too)"
+        ]
+        picked = st.selectbox(
+            "What should happen to their Educators?",
+            options=options,
+            index=0,
+            key=f"dlg_xfer_rm_{rm_name}",
+        )
+        if picked.startswith("Transfer all to RM "):
+            transfer_choice = picked.replace("Transfer all to RM ", "", 1)
+
+    purge_hist = st.checkbox(
+        f"Also delete {rm_name}'s past historical RM update rows",
+        value=False,
+        key=f"dlg_purge_rm_{rm_name}",
+    )
+
+    c1, c2 = st.columns(2)
+    if c1.button("🗑️ Confirm Delete RM", type="primary", use_container_width=True, key=f"dlg_ok_rm_{rm_name}"):
+        db.delete_rm_member(
+            rm_name=rm_name,
+            transfer_to_rm=transfer_choice,
+            purge_history=purge_hist,
+        )
+        st.session_state.pop("pending_delete_rm", None)
+        if transfer_choice:
+            st.toast(f"🗑️ Removed RM {rm_name} & transferred Educators to {transfer_choice}.")
+        else:
+            st.toast(f"🗑️ Removed RM {rm_name}.")
+        st.rerun()
+    if c2.button("Cancel", use_container_width=True, key=f"dlg_cancel_rm_{rm_name}"):
+        st.session_state.pop("pending_delete_rm", None)
+        st.rerun()
+
+
+if _has_dialog:
+    @st.dialog("🗑️ Remove Resigned Educator")
+    def open_delete_educator_dialog(edu_team_id: str, owner_rm: str, edu_name: str) -> None:
+        _render_delete_educator_body(edu_team_id, owner_rm, edu_name)
+
+    @st.dialog("🗑️ Remove Resigned RM")
+    def open_delete_rm_dialog(rm_name: str) -> None:
+        _render_delete_rm_body(rm_name)
+else:
+    def open_delete_educator_dialog(edu_team_id: str, owner_rm: str, edu_name: str) -> None:
+        _render_delete_educator_body(edu_team_id, owner_rm, edu_name)
+
+    def open_delete_rm_dialog(rm_name: str) -> None:
+        _render_delete_rm_body(rm_name)
+
 
 # ---------------------------------------------------------------------------
 # INTERACTIVE JAVASCRIPT HERO BANNER + HIGH-CONTRAST COGNOSPACE BRAND PLAQUE
 # ---------------------------------------------------------------------------
 def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, logo_src: str) -> None:
-    """
-    Renders an interactive HTML5 Canvas STEM/Orbital Constellation hero with CognoSpace branding.
-    - Mounts the CognoSpace logo inside a pure `#FFFFFF` rounded plaque so dark-charcoal
-      ("Space®" / "Experiential Learning") and orange ("Cogno") stay crisp in Dark & Light mode.
-    - Automatically syncs with Streamlit's Dark or Light theme in real time.
-    """
     logo_src_json = json.dumps(logo_src)
     today_json = json.dumps(today_label)
 
@@ -448,7 +812,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
           align-items: center;
           gap: 12px;
         }}
-        /* Pure-white brand plaque provides full contrast for dark-grey + orange logo */
         .logo-plaque {{
           display: inline-flex;
           align-items: center;
@@ -589,6 +952,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
 
           <div class="headline-wrap">
             <h1 id="greetingTitle">Daily Update Portal</h1>
+            <p>Unified STEM Educator, RM &amp; Associate Manager sync — instant Google Chat snapshots.</p>
           </div>
 
           <div class="meta-strip">
@@ -603,7 +967,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
           const TODAY_STR = {today_json};
           document.getElementById("dateLabel").textContent = TODAY_STR;
 
-          // 1. Render Custom Logo in Crisp White Plaque OR High-Contrast CognoSpace Plaque
           const brandEl = document.getElementById("brandContainer");
           if (LOGO_SRC) {{
             const plaque = document.createElement("div");
@@ -634,7 +997,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
             `;
           }}
 
-          // 2. Live IST Greeting & Digital Clock
           function updateClock() {{
             try {{
               const now = new Date();
@@ -662,7 +1024,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
           updateClock();
           setInterval(updateClock, 1000);
 
-          // 3. Auto-Detect Streamlit Parent Theme (Light vs Dark) in Real Time
           const heroRoot = document.getElementById("heroRoot");
           let isDark = true;
 
@@ -696,7 +1057,6 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
           syncTheme();
           setInterval(syncTheme, 1200);
 
-          // 4. Interactive HTML5 Canvas Orbital / Robotics Node Network
           const canvas = document.getElementById("constellationCanvas");
           const ctx = canvas.getContext("2d");
           let width = 0, height = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -712,7 +1072,7 @@ def render_interactive_cognospace_hero(active_rm_count: int, today_label: str, l
             canvas.height = height * dpr;
             ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-            const targetCount = width < 560 ? 22 : 38;
+            const targetCount = width < 560 ? 20 : 34;
             if (nodes.length === 0) {{
               for (let i = 0; i < targetCount; i++) {{
                 nodes.push({{
@@ -884,18 +1244,18 @@ EXAMPLES_BY_ROLE = {
 
 
 # ---------------------------------------------------------------------------
-# REUSABLE COMPONENT: 4-CATEGORY DAILY UPDATE FORM
+# REUSABLE COMPONENT: 4-CATEGORY DAILY UPDATE FORM (USES PREFETCHED BUNDLE)
 # ---------------------------------------------------------------------------
 def render_update_form(
     team_id: str,
-    team_meta: dict,
+    bundle: dict,
     member_name: str,
     role_type: str,
     selected_date: date,
     recipient_label: str,
 ) -> None:
-    active_roster = [m["member_name"] for m in db.get_team_roster(team_id, active_only=True)]
-    updates_for_day = db.get_updates_for_date(team_id, selected_date)
+    updates_for_day = bundle["updates"]
+    team_meta = bundle["team_meta"]
     existing_entry = updates_for_day.get(member_name)
 
     state_key = f"form_{team_id}_{selected_date.isoformat()}_{member_name}"
@@ -907,7 +1267,12 @@ def render_update_form(
         st.session_state["f_contributions"] = existing_entry["contributions"] if existing_entry else ""
         st.session_state["f_next_plan"] = existing_entry["next_plan"] if existing_entry else ""
 
-    prev_date_str, prev_plan_text = db.get_previous_plan(team_id, member_name, selected_date)
+    # Only query previous day's plan when today's entry hasn't been submitted yet
+    prev_date_str, prev_plan_text = (
+        (None, "")
+        if existing_entry
+        else db.get_previous_plan(team_id, member_name, selected_date)
+    )
 
     info_c1, info_c2 = st.columns([2.2, 1.8])
     with info_c1:
@@ -1004,8 +1369,7 @@ def render_update_form(
         )
 
         if should_dispatch:
-            fresh_updates = db.get_updates_for_date(team_id, selected_date)
-            fresh_team_meta = db.get_team(team_id) or team_meta
+            fresh_bundle = db.get_team_dashboard_bundle(team_id, selected_date)
             spin_msg = (
                 f"Sending updated snapshot (#{rev_num}) to {recipient_label}..."
                 if rev_num > 1
@@ -1014,10 +1378,10 @@ def render_update_form(
             with st.spinner(spin_msg):
                 ok, detail_msg = dispatch_notifications(
                     config=get_notification_config(),
-                    team_meta=fresh_team_meta,
+                    team_meta=fresh_bundle["team_meta"] or team_meta,
                     report_date=selected_date,
-                    team_names=active_roster,
-                    updates_by_member=fresh_updates,
+                    team_names=fresh_bundle["active_roster"],
+                    updates_by_member=fresh_bundle["updates"],
                     triggered_by=member_name,
                     revision_number=rev_num,
                 )
@@ -1046,18 +1410,17 @@ def render_update_form(
 
 
 # ---------------------------------------------------------------------------
-# REUSABLE COMPONENT: TEAM STATUS STRIP & SNAPSHOT BOARD
+# REUSABLE COMPONENTS: STATUS STRIP & CACHED SNAPSHOT BOARD
 # ---------------------------------------------------------------------------
-def render_status_strip(
-    team_id: str,
+def render_status_strip_from_bundle(
+    bundle: dict,
     role_singular: str,
     role_plural: str,
     recipient_label: str,
-    selected_date: date,
-) -> tuple[list[str], dict[str, dict], list[str]]:
-    active_roster = [m["member_name"] for m in db.get_team_roster(team_id, active_only=True)]
-    updates_today = db.get_updates_for_date(team_id, selected_date)
-    dispatch_info = db.get_dispatch_status(team_id, selected_date)
+) -> list[str]:
+    active_roster = bundle["active_roster"]
+    updates_today = bundle["updates"]
+    dispatch_info = bundle["dispatch_info"]
 
     completed_members = [m for m in active_roster if m in updates_today]
     pending_members = [m for m in active_roster if m not in updates_today]
@@ -1098,29 +1461,30 @@ def render_status_strip(
                 f"Snapshot sends automatically to <strong>{recipient_label}</strong> once the final update is saved.</div>",
                 unsafe_allow_html=True,
             )
-    return active_roster, updates_today, pending_members
+    return pending_members
 
 
-def render_board_view(
-    team_meta: dict,
-    active_roster: list[str],
-    updates_today: dict[str, dict],
+def render_board_view_from_bundle(
+    bundle: dict,
     selected_date: date,
     recipient_label: str,
 ) -> None:
-    dispatch_info = db.get_dispatch_status(team_meta["team_id"], selected_date)
+    team_meta = bundle["team_meta"]
+    active_roster = bundle["active_roster"]
+    updates_today = bundle["updates"]
+    dispatch_info = bundle["dispatch_info"]
+
     rev_num = int(dispatch_info.get("revision_count") or 1) if dispatch_info else 1
     trig_by = dispatch_info.get("triggered_by", "") if dispatch_info else ""
 
-    png_bytes = generate_snapshot_png(
-        report_date=selected_date,
-        team_names=active_roster,
-        updates_by_member=updates_today,
-        team_meta=team_meta,
+    png_bytes, xlsx_bytes, matrix_html = build_cached_board_exports(
+        report_date_iso=selected_date.isoformat(),
+        roster_tuple=tuple(active_roster),
+        updates_json=json.dumps(updates_today, sort_keys=True),
+        team_meta_json=json.dumps(team_meta, sort_keys=True),
         revision_number=rev_num,
         triggered_by=trig_by,
     )
-    xlsx_bytes = generate_excel_bytes(selected_date, active_roster, updates_today)
     file_slug = team_meta["team_id"].upper()
 
     c1, c2, c3 = st.columns([1.4, 1.4, 2.2])
@@ -1149,176 +1513,179 @@ def render_board_view(
             f"and re-send automatically if anyone updates an entry later on the same day."
         )
 
-    st.markdown(build_matrix_html(active_roster, updates_today, for_email=False), unsafe_allow_html=True)
+    st.markdown(matrix_html, unsafe_allow_html=True)
     if active_roster:
         with st.expander("🖼️ Preview Generated PNG Snapshot Image", expanded=False):
             st.image(png_bytes, use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
-# SINGLE MAIN LINK SIGN-IN GATE (WITH INTERACTIVE COGNOSPACE HERO)
+# FAST FRAGMENT SIGN-IN PANEL (ZERO HERO RELOAD WHEN SWITCHING DROPDOWNS)
 # ---------------------------------------------------------------------------
 LOGO_DATA_SRC = resolve_logo_src()
 
 
+@_fragment_decorator
+def render_fast_login_controls(directory: dict) -> None:
+    active_rms: list[str] = directory["active_rms"]
+    rm_pins: dict[str, str] = directory["rm_pins"]
+    educators_by_rm: dict[str, list[dict]] = directory["educators_by_rm"]
+
+    role_choice = st.radio(
+        "Sign in as",
+        options=["🎓 Educator", "👔 RM", "🛡️ Associate Manager"],
+        horizontal=True,
+    )
+
+    # 1. EDUCATOR SIGN-IN
+    if role_choice == "🎓 Educator":
+        if not active_rms:
+            st.warning("No active RMs found. Please ask the Associate Manager to configure the RM roster.")
+            return
+
+        sc1, sc2 = st.columns(2)
+        with sc1:
+            chosen_rm = st.selectbox("Select Your RM", options=active_rms, key="login_edu_rm")
+        edu_team_id = make_edu_team_id(chosen_rm)
+        edu_roster = educators_by_rm.get(chosen_rm, [])
+
+        if not edu_roster:
+            st.info(
+                f"No Educators have been added under **{chosen_rm}** yet. "
+                f"Please ask **{chosen_rm}** to sign in as RM and add your name under *Manage My Educators*."
+            )
+            return
+
+        edu_pin_map = {m["member_name"]: m["member_pin"] for m in edu_roster}
+        edu_names = list(edu_pin_map.keys())
+        with sc2:
+            chosen_edu = st.selectbox("Select Your Name", options=edu_names, key="login_edu_name")
+
+        saved_pin = edu_pin_map.get(chosen_edu, "")
+
+        if not saved_pin:
+            st.info(f"👋 First time here, **{chosen_edu}**! Create a 4-digit PIN to keep your updates private.")
+            with st.form("edu_first_pin_form"):
+                pc1, pc2 = st.columns(2)
+                new_p1 = pc1.text_input("Create 4-Digit PIN", type="password", placeholder="e.g. 1234")
+                new_p2 = pc2.text_input("Confirm 4-Digit PIN", type="password", placeholder="Re-enter PIN")
+                ok_btn = st.form_submit_button(
+                    "🔐 Set PIN & Open My Update Form",
+                    type="primary",
+                    use_container_width=True,
+                )
+            if ok_btn:
+                if len(new_p1.strip()) < 4:
+                    st.error("Please enter at least 4 digits/characters.")
+                elif new_p1.strip() != new_p2.strip():
+                    st.error("PINs did not match. Please try again.")
+                else:
+                    db.set_member_pin(edu_team_id, chosen_edu, new_p1.strip())
+                    st.session_state["auth"] = {
+                        "role": "EDUCATOR",
+                        "member_name": chosen_edu,
+                        "owner_rm": chosen_rm,
+                        "team_id": edu_team_id,
+                    }
+                    st.rerun()
+        else:
+            with st.form("edu_login_form"):
+                pin_in = st.text_input("Enter Your 4-Digit PIN", type="password")
+                login_btn = st.form_submit_button(
+                    "✍️ Open My Daily Update",
+                    type="primary",
+                    use_container_width=True,
+                )
+            if login_btn:
+                if pin_in.strip() == saved_pin:
+                    st.session_state["auth"] = {
+                        "role": "EDUCATOR",
+                        "member_name": chosen_edu,
+                        "owner_rm": chosen_rm,
+                        "team_id": edu_team_id,
+                    }
+                    st.rerun()
+                else:
+                    st.error(f"Incorrect PIN. (If you forgot it, ask RM {chosen_rm} to reset your PIN.)")
+
+    # 2. RM SIGN-IN
+    elif role_choice == "👔 RM":
+        if not active_rms:
+            st.warning("No active RMs configured yet.")
+            return
+
+        chosen_rm = st.selectbox("Select Your Name (RM)", options=active_rms, key="login_rm_name")
+        saved_rm_pin = rm_pins.get(chosen_rm, "")
+
+        if not saved_rm_pin:
+            st.info(f"👋 Welcome **{chosen_rm}**! Create your 4-digit RM PIN to unlock your RM & Educator workspace.")
+            with st.form("rm_first_pin_form"):
+                rc1, rc2 = st.columns(2)
+                rp1 = rc1.text_input("Create 4-Digit RM PIN", type="password", placeholder="e.g. 4512")
+                rp2 = rc2.text_input("Confirm 4-Digit RM PIN", type="password", placeholder="Re-enter PIN")
+                rm_set_btn = st.form_submit_button("🔐 Set RM PIN & Sign In", type="primary", use_container_width=True)
+            if rm_set_btn:
+                if len(rp1.strip()) < 4:
+                    st.error("Please enter at least 4 digits/characters.")
+                elif rp1.strip() != rp2.strip():
+                    st.error("PINs did not match.")
+                else:
+                    db.set_member_pin(RM_TEAM_ID, chosen_rm, rp1.strip())
+                    st.session_state["auth"] = {
+                        "role": "RM",
+                        "member_name": chosen_rm,
+                        "edu_team_id": make_edu_team_id(chosen_rm),
+                    }
+                    st.rerun()
+        else:
+            with st.form("rm_login_form"):
+                rm_pin_in = st.text_input("Enter Your RM PIN", type="password")
+                rm_login_btn = st.form_submit_button(
+                    "🚀 Sign In to RM Workspace",
+                    type="primary",
+                    use_container_width=True,
+                )
+            if rm_login_btn:
+                master_pin = get_secret("MANAGER_PIN", "1234")
+                if rm_pin_in.strip() in (saved_rm_pin, master_pin):
+                    st.session_state["auth"] = {
+                        "role": "RM",
+                        "member_name": chosen_rm,
+                        "edu_team_id": make_edu_team_id(chosen_rm),
+                    }
+                    st.rerun()
+                else:
+                    st.error("Incorrect RM PIN. (Ask the Associate Manager if you need a PIN reset.)")
+
+    # 3. ASSOCIATE MANAGER SIGN-IN
+    else:
+        with st.form("mgr_login_form"):
+            mgr_pin_in = st.text_input("Enter Associate Manager PIN", type="password")
+            mgr_btn = st.form_submit_button(
+                "🛡️ Sign In as Associate Manager",
+                type="primary",
+                use_container_width=True,
+            )
+        if mgr_btn:
+            if mgr_pin_in.strip() == get_secret("MANAGER_PIN", "1234"):
+                st.session_state["auth"] = {"role": "MANAGER", "member_name": "Associate Manager"}
+                st.rerun()
+            else:
+                st.error("Incorrect Associate Manager PIN.")
+
+
 def render_login_screen() -> None:
-    active_rms = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
+    directory = db.get_login_directory()
     today_label = datetime.now(IST).strftime("%a, %d %b %Y")
 
     _, center_col, _ = st.columns([0.55, 2.6, 0.55])
     with center_col:
         render_interactive_cognospace_hero(
-            active_rm_count=len(active_rms),
+            active_rm_count=len(directory["active_rms"]),
             today_label=today_label,
             logo_src=LOGO_DATA_SRC,
         )
-
-        role_choice = st.radio(
-            "Sign in as",
-            options=["🎓 Educator", "👔 RM", "🛡️ Associate Manager"],
-            horizontal=True,
-        )
-
-        # 1. EDUCATOR SIGN-IN
-        if role_choice == "🎓 Educator":
-            if not active_rms:
-                st.warning("No active RMs found. Please ask the Associate Manager to configure the RM roster.")
-                return
-
-            sc1, sc2 = st.columns(2)
-            with sc1:
-                chosen_rm = st.selectbox("Select Your RM", options=active_rms, key="login_edu_rm")
-            edu_team_id = make_edu_team_id(chosen_rm)
-            edu_roster = db.get_team_roster(edu_team_id, active_only=True)
-
-            if not edu_roster:
-                st.info(
-                    f"No Educators have been added under **{chosen_rm}** yet. "
-                    f"Please ask **{chosen_rm}** to sign in as RM and add your name under *Manage My Educators*."
-                )
-                return
-
-            edu_names = [m["member_name"] for m in edu_roster]
-            with sc2:
-                chosen_edu = st.selectbox("Select Your Name", options=edu_names, key="login_edu_name")
-
-            edu_rec = db.get_member_record(edu_team_id, chosen_edu)
-            saved_pin = edu_rec["member_pin"] if edu_rec else ""
-
-            if not saved_pin:
-                st.info(f"👋 First time here, **{chosen_edu}**! Create a 4-digit PIN to keep your updates private.")
-                with st.form("edu_first_pin_form"):
-                    pc1, pc2 = st.columns(2)
-                    new_p1 = pc1.text_input("Create 4-Digit PIN", type="password", placeholder="e.g. 1234")
-                    new_p2 = pc2.text_input("Confirm 4-Digit PIN", type="password", placeholder="Re-enter PIN")
-                    ok_btn = st.form_submit_button(
-                        "🔐 Set PIN & Open My Update Form",
-                        type="primary",
-                        use_container_width=True,
-                    )
-                if ok_btn:
-                    if len(new_p1.strip()) < 4:
-                        st.error("Please enter at least 4 digits/characters.")
-                    elif new_p1.strip() != new_p2.strip():
-                        st.error("PINs did not match. Please try again.")
-                    else:
-                        db.set_member_pin(edu_team_id, chosen_edu, new_p1.strip())
-                        st.session_state["auth"] = {
-                            "role": "EDUCATOR",
-                            "member_name": chosen_edu,
-                            "owner_rm": chosen_rm,
-                            "team_id": edu_team_id,
-                        }
-                        st.rerun()
-            else:
-                with st.form("edu_login_form"):
-                    pin_in = st.text_input("Enter Your 4-Digit PIN", type="password")
-                    login_btn = st.form_submit_button(
-                        "✍️ Open My Daily Update",
-                        type="primary",
-                        use_container_width=True,
-                    )
-                if login_btn:
-                    if pin_in.strip() == saved_pin:
-                        st.session_state["auth"] = {
-                            "role": "EDUCATOR",
-                            "member_name": chosen_edu,
-                            "owner_rm": chosen_rm,
-                            "team_id": edu_team_id,
-                        }
-                        st.rerun()
-                    else:
-                        st.error(f"Incorrect PIN. (If you forgot it, ask RM {chosen_rm} to reset your PIN.)")
-
-        # 2. RM SIGN-IN
-        elif role_choice == "👔 RM":
-            if not active_rms:
-                st.warning("No active RMs configured yet.")
-                return
-
-            chosen_rm = st.selectbox("Select Your Name (RM)", options=active_rms, key="login_rm_name")
-            rm_rec = db.get_member_record(RM_TEAM_ID, chosen_rm)
-            edu_team = db.get_team(make_edu_team_id(chosen_rm))
-            saved_rm_pin = (
-                (rm_rec["member_pin"] if rm_rec else "")
-                or (edu_team["team_pin"].strip() if edu_team else "")
-            )
-
-            if not saved_rm_pin:
-                st.info(f"👋 Welcome **{chosen_rm}**! Create your 4-digit RM PIN to unlock your RM & Educator workspace.")
-                with st.form("rm_first_pin_form"):
-                    rc1, rc2 = st.columns(2)
-                    rp1 = rc1.text_input("Create 4-Digit RM PIN", type="password", placeholder="e.g. 4512")
-                    rp2 = rc2.text_input("Confirm 4-Digit RM PIN", type="password", placeholder="Re-enter PIN")
-                    rm_set_btn = st.form_submit_button("🔐 Set RM PIN & Sign In", type="primary", use_container_width=True)
-                if rm_set_btn:
-                    if len(rp1.strip()) < 4:
-                        st.error("Please enter at least 4 digits/characters.")
-                    elif rp1.strip() != rp2.strip():
-                        st.error("PINs did not match.")
-                    else:
-                        db.set_member_pin(RM_TEAM_ID, chosen_rm, rp1.strip())
-                        st.session_state["auth"] = {
-                            "role": "RM",
-                            "member_name": chosen_rm,
-                            "edu_team_id": make_edu_team_id(chosen_rm),
-                        }
-                        st.rerun()
-            else:
-                with st.form("rm_login_form"):
-                    rm_pin_in = st.text_input("Enter Your RM PIN", type="password")
-                    rm_login_btn = st.form_submit_button(
-                        "🚀 Sign In to RM Workspace",
-                        type="primary",
-                        use_container_width=True,
-                    )
-                if rm_login_btn:
-                    master_pin = get_secret("MANAGER_PIN", "1234")
-                    if rm_pin_in.strip() in (saved_rm_pin, master_pin):
-                        st.session_state["auth"] = {
-                            "role": "RM",
-                            "member_name": chosen_rm,
-                            "edu_team_id": make_edu_team_id(chosen_rm),
-                        }
-                        st.rerun()
-                    else:
-                        st.error("Incorrect RM PIN. (Ask the Associate Manager if you need a PIN reset.)")
-
-        # 3. ASSOCIATE MANAGER SIGN-IN
-        else:
-            with st.form("mgr_login_form"):
-                mgr_pin_in = st.text_input("Enter Associate Manager PIN", type="password")
-                mgr_btn = st.form_submit_button(
-                    "🛡️ Sign In as Associate Manager",
-                    type="primary",
-                    use_container_width=True,
-                )
-            if mgr_btn:
-                if mgr_pin_in.strip() == get_secret("MANAGER_PIN", "1234"):
-                    st.session_state["auth"] = {"role": "MANAGER", "member_name": "Associate Manager"}
-                    st.rerun()
-                else:
-                    st.error("Incorrect Associate Manager PIN.")
+        render_fast_login_controls(directory)
 
 
 # ===========================================================================
@@ -1337,14 +1704,12 @@ top_hdr_col, top_date_col, top_out_col = st.columns([3.2, 1.15, 0.8])
 
 with top_date_col:
     if auth["role"] == "EDUCATOR" and not allow_edu_past:
-        # Lock Educators strictly to Today's IST date (no past-date edits and no future entries)
         selected_date: date = today_ist
         st.markdown(
             f"<div class='cs-today-lock'>📅 Today • {today_ist.strftime('%d %b %Y')}</div>",
             unsafe_allow_html=True,
         )
     else:
-        # RMs and Associate Manager can inspect/edit past dates, while future dates remain blocked
         selected_date = st.date_input(
             "Report Date (IST)",
             value=today_ist,
@@ -1371,7 +1736,12 @@ if auth["role"] == "EDUCATOR":
     edu_name = auth["member_name"]
     owner_rm = auth["owner_rm"]
     edu_team_id = auth["team_id"]
-    edu_team_meta = db.get_team(edu_team_id)
+    edu_bundle = db.get_team_dashboard_bundle(edu_team_id, selected_date)
+
+    # Sign out cleanly if this Educator was removed while signed in
+    if not any(m["member_name"] == edu_name for m in edu_bundle["all_roster"]):
+        st.session_state.pop("auth", None)
+        st.rerun()
 
     with top_hdr_col:
         st.markdown(
@@ -1391,7 +1761,7 @@ if auth["role"] == "EDUCATOR":
 
     render_update_form(
         team_id=edu_team_id,
-        team_meta=edu_team_meta,
+        bundle=edu_bundle,
         member_name=edu_name,
         role_type="EDUCATOR",
         selected_date=selected_date,
@@ -1399,13 +1769,19 @@ if auth["role"] == "EDUCATOR":
     )
 
 # ---------------------------------------------------------------------------
-# VIEW 2: RM VIEW (OWN RM UPDATE + RM BOARD + ONLY THIS RM'S EDUCATORS)
+# VIEW 2: RM VIEW (OWN RM UPDATE + RM BOARD + EDUCATOR MANAGEMENT & DELETE)
 # ---------------------------------------------------------------------------
 elif auth["role"] == "RM":
     rm_name = auth["member_name"]
     edu_team_id = auth["edu_team_id"]
-    rm_team_meta = db.get_team(RM_TEAM_ID)
-    edu_team_meta = db.get_team(edu_team_id)
+
+    rm_bundle = db.get_team_dashboard_bundle(RM_TEAM_ID, selected_date)
+    edu_bundle = db.get_team_dashboard_bundle(edu_team_id, selected_date)
+    edu_team_meta = edu_bundle["team_meta"]
+
+    if not any(m["member_name"] == rm_name for m in rm_bundle["all_roster"]):
+        st.session_state.pop("auth", None)
+        st.rerun()
 
     with top_hdr_col:
         st.markdown(
@@ -1433,10 +1809,10 @@ elif auth["role"] == "RM":
     )
 
     with t_my_rm:
-        render_status_strip(RM_TEAM_ID, "RM", "RMs", "Associate Manager", selected_date)
+        render_status_strip_from_bundle(rm_bundle, "RM", "RMs", "Associate Manager")
         render_update_form(
             team_id=RM_TEAM_ID,
-            team_meta=rm_team_meta,
+            bundle=rm_bundle,
             member_name=rm_name,
             role_type="RM",
             selected_date=selected_date,
@@ -1444,10 +1820,8 @@ elif auth["role"] == "RM":
         )
 
     with t_rm_board:
-        rm_active, rm_updates, _ = render_status_strip(
-            RM_TEAM_ID, "RM", "RMs", "Associate Manager", selected_date
-        )
-        render_board_view(rm_team_meta, rm_active, rm_updates, selected_date, "Associate Manager")
+        render_status_strip_from_bundle(rm_bundle, "RM", "RMs", "Associate Manager")
+        render_board_view_from_bundle(rm_bundle, selected_date, "Associate Manager")
 
     with t_my_edu_board:
         if not edu_team_meta["webhook_url"].strip() and not edu_team_meta["recipient_email"].strip():
@@ -1455,20 +1829,18 @@ elif auth["role"] == "RM":
                 "⚙️ Paste your **Google Chat Webhook URL** (or email) in the **⚙️ Manage My Educators** tab "
                 "so your Educators' snapshot arrives automatically!"
             )
-        edu_active, edu_updates, _ = render_status_strip(
-            edu_team_id, "Educator", "Educators", f"RM {rm_name}", selected_date
-        )
-        if not edu_active:
+        render_status_strip_from_bundle(edu_bundle, "Educator", "Educators", f"RM {rm_name}")
+        if not edu_bundle["active_roster"]:
             st.info("You haven't added any active Educators yet. Open **⚙️ Manage My Educators** to add your team.")
         else:
-            render_board_view(edu_team_meta, edu_active, edu_updates, selected_date, f"RM {rm_name}")
+            render_board_view_from_bundle(edu_bundle, selected_date, f"RM {rm_name}")
 
     with t_my_edu_cfg:
-        edu_active = [m["member_name"] for m in db.get_team_roster(edu_team_id, active_only=True)]
-        edu_updates = db.get_updates_for_date(edu_team_id, selected_date)
+        edu_active = edu_bundle["active_roster"]
+        edu_updates = edu_bundle["updates"]
         edu_pending = [m for m in edu_active if m not in edu_updates]
 
-        col_cfg1, col_cfg2 = st.columns(2)
+        col_cfg1, col_cfg2 = st.columns([1.0, 1.15])
         with col_cfg1:
             st.markdown(f"#### 📨 {rm_name}'s Snapshot Delivery Settings")
             with st.form(f"rm_delivery_cfg_{edu_team_id}"):
@@ -1496,13 +1868,12 @@ elif auth["role"] == "RM":
                 type="primary",
                 use_container_width=True,
             ):
-                fresh_meta = db.get_team(edu_team_id)
-                disp_info = db.get_dispatch_status(edu_team_id, selected_date)
+                disp_info = edu_bundle["dispatch_info"]
                 next_rev = (int(disp_info["revision_count"]) + 1) if (disp_info and disp_info["status"] == "SENT") else 1
                 with st.spinner("Sending Educators' snapshot..."):
                     ok, detail = dispatch_notifications(
                         config=get_notification_config(),
-                        team_meta=fresh_meta,
+                        team_meta=db.get_team(edu_team_id),
                         report_date=selected_date,
                         team_names=edu_active,
                         updates_by_member=edu_updates,
@@ -1526,13 +1897,13 @@ elif auth["role"] == "RM":
                         edu_team_id, selected_date, lv_edu, True, "", "", "", ""
                     )
                     if should_send:
-                        fresh = db.get_updates_for_date(edu_team_id, selected_date)
+                        fresh = db.get_team_dashboard_bundle(edu_team_id, selected_date)
                         ok, detail = dispatch_notifications(
                             get_notification_config(),
-                            db.get_team(edu_team_id),
+                            fresh["team_meta"],
                             selected_date,
-                            edu_active,
-                            fresh,
+                            fresh["active_roster"],
+                            fresh["updates"],
                             f"{lv_edu} (Leave marked by RM {rm_name})",
                             rev_n,
                         )
@@ -1544,8 +1915,8 @@ elif auth["role"] == "RM":
                 st.success("All active Educators in your team have submitted for this date.")
 
         with col_cfg2:
-            st.markdown(f"#### 👥 {rm_name}'s Educators Roster & PIN Reset")
-            st.caption("Educators added here sign in from the **same main portal link** and only see their own update form.")
+            st.markdown(f"#### 👥 {rm_name}'s Educators Roster, PIN Reset & Delete")
+            st.caption("Uncheck to pause temporarily, or click **🗑️** to permanently remove a resigned Educator.")
 
             with st.form(f"add_edu_form_{edu_team_id}", clear_on_submit=True):
                 ac1, ac2 = st.columns([1.6, 1.2])
@@ -1563,14 +1934,13 @@ elif auth["role"] == "RM":
                     else:
                         st.warning("Please enter a unique, non-empty Educator name.")
 
-            all_edus = db.get_team_roster(edu_team_id, active_only=False)
-            for m in all_edus:
+            for m in edu_bundle["all_roster"]:
                 e_name = m["member_name"]
                 e_act = m["is_active"]
                 has_p = bool(m["member_pin"])
-                rc1, rc2, rc3 = st.columns([1.6, 1.2, 1.0])
+                rc1, rc2, rc3, rc4 = st.columns([1.55, 1.05, 0.85, 0.45])
                 new_act = rc1.checkbox(
-                    f"{e_name} {'🔐' if has_p else '(No PIN yet)'}",
+                    f"{e_name} {'🔐' if has_p else '(No PIN)'}",
                     value=e_act,
                     key=f"edu_act_{edu_team_id}_{e_name}",
                 )
@@ -1584,19 +1954,30 @@ elif auth["role"] == "RM":
                     label_visibility="collapsed",
                     key=f"edu_rst_in_{edu_team_id}_{e_name}",
                 )
-                if rc3.button("Set PIN", key=f"edu_rst_btn_{edu_team_id}_{e_name}", use_container_width=True):
+                if rc3.button("PIN", key=f"edu_rst_btn_{edu_team_id}_{e_name}", use_container_width=True, help=f"Set new PIN for {e_name}"):
                     if len(rst_pin.strip()) >= 4:
                         db.set_member_pin(edu_team_id, e_name, rst_pin.strip())
-                        st.success(f"Updated PIN for {e_name}!")
+                        st.toast(f"🔐 Updated PIN for {e_name}!")
                         st.rerun()
                     else:
                         st.warning("PIN must be ≥4 chars.")
+                if rc4.button("🗑️", key=f"edu_del_btn_{edu_team_id}_{e_name}", use_container_width=True, help=f"Delete resigned Educator {e_name}"):
+                    if _has_dialog:
+                        open_delete_educator_dialog(edu_team_id, rm_name, e_name)
+                    else:
+                        st.session_state["pending_delete_edu"] = (edu_team_id, rm_name, e_name)
+                        st.rerun()
+
+            if not _has_dialog and st.session_state.get("pending_delete_edu"):
+                tid_p, orm_p, ename_p = st.session_state["pending_delete_edu"]
+                open_delete_educator_dialog(tid_p, orm_p, ename_p)
 
 # ---------------------------------------------------------------------------
-# VIEW 3: ASSOCIATE MANAGER VIEW (RM BOARD & CEO SNAPSHOT + ADMIN CONTROLS)
+# VIEW 3: ASSOCIATE MANAGER VIEW (RM BOARD + ADMIN CONTROLS & RM DELETE)
 # ---------------------------------------------------------------------------
 elif auth["role"] == "MANAGER":
-    rm_team_meta = db.get_team(RM_TEAM_ID)
+    rm_bundle = db.get_team_dashboard_bundle(RM_TEAM_ID, selected_date)
+    rm_team_meta = rm_bundle["team_meta"]
 
     with top_hdr_col:
         st.markdown(
@@ -1622,17 +2003,15 @@ elif auth["role"] == "MANAGER":
     )
 
     with tab_mgr_board:
-        rm_active, rm_updates, _ = render_status_strip(
-            RM_TEAM_ID, "RM", "RMs", "Associate Manager", selected_date
-        )
-        render_board_view(rm_team_meta, rm_active, rm_updates, selected_date, "Associate Manager")
+        render_status_strip_from_bundle(rm_bundle, "RM", "RMs", "Associate Manager")
+        render_board_view_from_bundle(rm_bundle, selected_date, "Associate Manager")
 
     with tab_mgr_ctrl:
-        rm_active = [m["member_name"] for m in db.get_team_roster(RM_TEAM_ID, active_only=True)]
-        rm_updates = db.get_updates_for_date(RM_TEAM_ID, selected_date)
+        rm_active = rm_bundle["active_roster"]
+        rm_updates = rm_bundle["updates"]
         rm_pending = [m for m in rm_active if m not in rm_updates]
 
-        mc1, mc2 = st.columns(2)
+        mc1, mc2 = st.columns([1.0, 1.15])
         with mc1:
             st.markdown("#### 🚀 Manual RM Report Dispatch")
             gchat_ok = "Connected ✅" if (rm_team_meta["webhook_url"] or get_secret("GCHAT_WEBHOOK_URL")).strip() else "Not set"
@@ -1645,7 +2024,7 @@ elif auth["role"] == "MANAGER":
                 type="primary",
                 use_container_width=True,
             ):
-                disp_info = db.get_dispatch_status(RM_TEAM_ID, selected_date)
+                disp_info = rm_bundle["dispatch_info"]
                 next_rev = (int(disp_info["revision_count"]) + 1) if (disp_info and disp_info["status"] == "SENT") else 1
                 with st.spinner("Sending RM snapshot..."):
                     ok, msg_detail = dispatch_notifications(
@@ -1674,13 +2053,13 @@ elif auth["role"] == "MANAGER":
                         RM_TEAM_ID, selected_date, lv_rm, True, "", "", "", ""
                     )
                     if should_send:
-                        fresh = db.get_updates_for_date(RM_TEAM_ID, selected_date)
+                        fresh = db.get_team_dashboard_bundle(RM_TEAM_ID, selected_date)
                         ok, detail = dispatch_notifications(
                             get_notification_config(),
                             rm_team_meta,
                             selected_date,
-                            rm_active,
-                            fresh,
+                            fresh["active_roster"],
+                            fresh["updates"],
                             f"{lv_rm} (Leave marked by Associate Manager)",
                             rev_n,
                         )
@@ -1692,7 +2071,8 @@ elif auth["role"] == "MANAGER":
                 st.success("All active RMs have submitted for this date.")
 
         with mc2:
-            st.markdown("#### 👥 Active RM Roster & PIN Reset")
+            st.markdown("#### 👥 Active RM Roster, PIN Reset & Delete")
+            st.caption("Uncheck to pause temporarily, or click **🗑️** to remove a resigned RM (with Educator transfer).")
             with st.form("add_rm_form", clear_on_submit=True):
                 rc1, rc2 = st.columns([1.6, 1.2])
                 new_rm_n = rc1.text_input("New RM Name", placeholder="e.g. Aman")
@@ -1706,13 +2086,13 @@ elif auth["role"] == "MANAGER":
                     else:
                         st.warning("Please enter a unique, non-empty RM name.")
 
-            for rm_m in db.get_team_roster(RM_TEAM_ID, active_only=False):
+            for rm_m in rm_bundle["all_roster"]:
                 r_name = rm_m["member_name"]
                 r_act = rm_m["is_active"]
                 has_p = bool(rm_m["member_pin"])
-                c1, c2, c3 = st.columns([1.6, 1.2, 1.0])
+                c1, c2, c3, c4 = st.columns([1.55, 1.05, 0.85, 0.45])
                 n_act = c1.checkbox(
-                    f"{r_name} {'🔐' if has_p else '(No PIN yet)'}",
+                    f"{r_name} {'🔐' if has_p else '(No PIN)'}",
                     value=r_act,
                     key=f"mgr_rm_act_{r_name}",
                 )
@@ -1726,10 +2106,19 @@ elif auth["role"] == "MANAGER":
                     label_visibility="collapsed",
                     key=f"mgr_rm_pin_{r_name}",
                 )
-                if c3.button("Set PIN", key=f"mgr_rm_btn_{r_name}", use_container_width=True):
+                if c3.button("PIN", key=f"mgr_rm_btn_{r_name}", use_container_width=True, help=f"Set new PIN for RM {r_name}"):
                     if len(r_pin_in.strip()) >= 4:
                         db.set_member_pin(RM_TEAM_ID, r_name, r_pin_in.strip())
-                        st.success(f"Updated PIN for {r_name}!")
+                        st.toast(f"🔐 Updated PIN for {r_name}!")
                         st.rerun()
                     else:
                         st.warning("PIN must be ≥4 chars.")
+                if c4.button("🗑️", key=f"mgr_rm_del_{r_name}", use_container_width=True, help=f"Delete resigned RM {r_name}"):
+                    if _has_dialog:
+                        open_delete_rm_dialog(r_name)
+                    else:
+                        st.session_state["pending_delete_rm"] = r_name
+                        st.rerun()
+
+            if not _has_dialog and st.session_state.get("pending_delete_rm"):
+                open_delete_rm_dialog(st.session_state["pending_delete_rm"])
