@@ -1,7 +1,8 @@
 """
-RM Daily Update Portal — Streamlit Web Application
-Automates team daily updates and triggers Associate Manager / CEO snapshot delivery
-the moment the final active team member submits for the day.
+RM & Educator Daily Update Portal (V2 — Multi-Team Hierarchy)
+- Core RM Portal: RMs submit updates -> automated snapshot sent to Associate Manager.
+- Per-RM Educator Portals: Educators under each RM submit updates -> automated snapshot sent
+  STRICTLY to their respective RM (isolated from Associate Manager and other RMs).
 """
 
 from __future__ import annotations
@@ -12,18 +13,18 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
-from database import DatabaseManager
+from database import RM_TEAM_ID, DatabaseManager
 from exporter import (
     build_matrix_html,
     dispatch_notifications,
-    generate_ceo_snapshot_png,
     generate_excel_bytes,
+    generate_snapshot_png,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
 
 st.set_page_config(
-    page_title="RM Daily Update Portal",
+    page_title="Daily Update Portal",
     page_icon="📋",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -63,26 +64,31 @@ st.markdown(
     """
     <style>
       .block-container {
-        padding-top: 1.6rem;
+        padding-top: 1.4rem;
         padding-bottom: 2.5rem;
         max-width: 1280px;
       }
       .hero-card {
-        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
         color: #ffffff;
-        padding: 1.35rem 1.6rem;
+        padding: 1.3rem 1.6rem;
         border-radius: 14px;
-        margin-bottom: 1rem;
+        margin-bottom: 0.9rem;
         box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
       }
+      .hero-rm {
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      }
+      .hero-edu {
+        background: linear-gradient(135deg, #1e3a8a 0%, #1d4ed8 100%);
+      }
       .hero-title {
-        font-size: 1.55rem;
+        font-size: 1.5rem;
         font-weight: 700;
         margin: 0;
         letter-spacing: -0.01em;
       }
       .hero-sub {
-        color: #cbd5e1;
+        color: #dbeafe;
         font-size: 0.92rem;
         margin-top: 0.25rem;
       }
@@ -90,7 +96,7 @@ st.markdown(
         display: flex;
         flex-wrap: wrap;
         gap: 8px;
-        margin: 0.75rem 0 0.5rem 0;
+        margin: 0.7rem 0 0.5rem 0;
       }
       .rm-pill {
         display: inline-flex;
@@ -143,102 +149,176 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+all_teams = db.list_teams()
+team_by_id = {t["team_id"]: t for t in all_teams}
+
+qp_team = st.query_params.get("team", RM_TEAM_ID)
+if qp_team not in team_by_id:
+    qp_team = RM_TEAM_ID
+
+is_locked_view = st.query_params.get("lock", "0") == "1"
 today_ist = datetime.now(IST).date()
 
-hdr_col, date_col = st.columns([3.6, 1.1])
-with date_col:
-    selected_date: date = st.date_input(
-        "Report Date (IST)",
-        value=today_ist,
-        max_value=today_ist,
-        help="Defaults to today in IST. Select an earlier date to view or update past logs.",
-    )
+if is_locked_view and qp_team != RM_TEAM_ID:
+    current_team_id = qp_team
+    hdr_col, date_col = st.columns([3.6, 1.1])
+    with date_col:
+        selected_date: date = st.date_input(
+            "Report Date (IST)",
+            value=today_ist,
+            max_value=today_ist,
+        )
+else:
+    sw_col, date_col = st.columns([3.2, 1.1])
+    team_ids = [t["team_id"] for t in all_teams]
 
-active_roster = [m["rm_name"] for m in db.get_team_roster(active_only=True)]
-updates_today = db.get_updates_for_date(selected_date)
-dispatch_info = db.get_dispatch_status(selected_date)
+    def _format_team_option(tid: str) -> str:
+        t = team_by_id[tid]
+        if t["team_type"] == "RM":
+            return "👔 RM Daily Update (Reports to Associate Manager)"
+        return f"🎓 {t['owner_rm']}'s Educators (Reports only to {t['owner_rm']})"
 
-completed_rms = [rm for rm in active_roster if rm in updates_today]
-pending_rms = [rm for rm in active_roster if rm not in updates_today]
-completion_ratio = (len(completed_rms) / len(active_roster)) if active_roster else 0.0
+    with sw_col:
+        current_team_id = st.selectbox(
+            "Select Update Workspace",
+            options=team_ids,
+            index=team_ids.index(qp_team),
+            format_func=_format_team_option,
+        )
+        if st.query_params.get("team") != current_team_id:
+            st.query_params["team"] = current_team_id
+            if "member" in st.query_params:
+                del st.query_params["member"]
+            if "rm" in st.query_params and current_team_id != RM_TEAM_ID:
+                del st.query_params["rm"]
+
+    with date_col:
+        selected_date = st.date_input(
+            "Report Date (IST)",
+            value=today_ist,
+            max_value=today_ist,
+        )
+    hdr_col = st.container()
+
+current_team = team_by_id[current_team_id]
+is_rm_board = current_team["team_type"] == "RM"
+role_singular = "RM" if is_rm_board else "Educator"
+role_plural = "RMs" if is_rm_board else "Educators"
+recipient_label = "Associate Manager" if is_rm_board else f"RM {current_team['owner_rm']}"
+
+active_roster = [m["member_name"] for m in db.get_team_roster(current_team_id, active_only=True)]
+updates_today = db.get_updates_for_date(current_team_id, selected_date)
+dispatch_info = db.get_dispatch_status(current_team_id, selected_date)
+
+completed_members = [m for m in active_roster if m in updates_today]
+pending_members = [m for m in active_roster if m not in updates_today]
+completion_ratio = (len(completed_members) / len(active_roster)) if active_roster else 0.0
+
+hero_cls = "hero-rm" if is_rm_board else "hero-edu"
+board_heading = (
+    "📋 RM Daily Update Portal"
+    if is_rm_board
+    else f"🎓 Educator Daily Update — {current_team['owner_rm']}'s Team"
+)
 
 with hdr_col:
     st.markdown(
         f"""
-        <div class="hero-card">
-          <p class="hero-title">📋 RM Daily Update Portal</p>
+        <div class="hero-card {hero_cls}">
+          <p class="hero-title">{board_heading}</p>
           <p class="hero-sub">
             {selected_date.strftime('%A, %d %B %Y')} &nbsp;•&nbsp;
-            <strong>{len(completed_rms)} of {len(active_roster)}</strong> active RMs completed
+            <strong>{len(completed_members)} of {len(active_roster)}</strong> active {role_plural} completed
+            &nbsp;•&nbsp; Snapshot Recipient: <strong>{recipient_label} Only</strong>
           </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-pills_html = []
-for rm in active_roster:
-    entry = updates_today.get(rm)
-    if not entry:
-        pills_html.append(f"<span class='rm-pill pill-pending'>⏳ {rm}</span>")
-    elif entry.get("is_leave"):
-        pills_html.append(f"<span class='rm-pill pill-leave'>🏖️ {rm} (Leave)</span>")
-    else:
-        pills_html.append(f"<span class='rm-pill pill-done'>✅ {rm}</span>")
+if not is_rm_board and not current_team["recipient_email"].strip() and not current_team["webhook_url"].strip():
+    st.warning(
+        f"⚙️ **Setup Needed for {current_team['owner_rm']}:** Open the **⚙️ {current_team['owner_rm']}'s Team Controls** tab "
+        f"to enter **{current_team['owner_rm']}'s email address** and add your Educators so snapshots deliver directly to you."
+    )
 
-st.markdown(f"<div class='pill-wrap'>{''.join(pills_html)}</div>", unsafe_allow_html=True)
-st.progress(completion_ratio)
+if active_roster:
+    pills_html = []
+    for m in active_roster:
+        entry = updates_today.get(m)
+        if not entry:
+            pills_html.append(f"<span class='rm-pill pill-pending'>⏳ {m}</span>")
+        elif entry.get("is_leave"):
+            pills_html.append(f"<span class='rm-pill pill-leave'>🏖️ {m} (Leave)</span>")
+        else:
+            pills_html.append(f"<span class='rm-pill pill-done'>✅ {m}</span>")
 
-if dispatch_info and dispatch_info["status"] == "SENT":
-    st.markdown(
-        f"<div class='status-banner banner-sent'>🚀 <strong>Daily Summary Automatically Sent!</strong> "
-        f"Triggered by <strong>{dispatch_info['triggered_by']}</strong> at {dispatch_info['sent_at']} "
-        f"({dispatch_info['details']}).</div>",
-        unsafe_allow_html=True,
-    )
-elif dispatch_info and dispatch_info["status"] == "FAILED":
-    st.markdown(
-        f"<div class='status-banner banner-warn'>⚠️ <strong>All RMs submitted</strong>, but automatic notification returned: "
-        f"<em>{dispatch_info['details']}</em>. You can download the CEO Snapshot PNG in Tab 2 or retry from Tab 3.</div>",
-        unsafe_allow_html=True,
-    )
-elif pending_rms:
-    st.markdown(
-        f"<div class='status-banner banner-wait'>⏳ Waiting on <strong>{len(pending_rms)}</strong> more "
-        f"{'person' if len(pending_rms) == 1 else 'people'} ({', '.join(pending_rms)}). "
-        f"The report & CEO snapshot PNG will dispatch to the Associate Manager automatically once the last update is saved.</div>",
-        unsafe_allow_html=True,
-    )
+    st.markdown(f"<div class='pill-wrap'>{''.join(pills_html)}</div>", unsafe_allow_html=True)
+    st.progress(completion_ratio)
+
+    if dispatch_info and dispatch_info["status"] == "SENT":
+        st.markdown(
+            f"<div class='status-banner banner-sent'>🚀 <strong>Daily Snapshot Automatically Sent to {recipient_label}!</strong> "
+            f"Triggered by <strong>{dispatch_info['triggered_by']}</strong> at {dispatch_info['sent_at']} "
+            f"({dispatch_info['details']}).</div>",
+            unsafe_allow_html=True,
+        )
+    elif dispatch_info and dispatch_info["status"] == "FAILED":
+        st.markdown(
+            f"<div class='status-banner banner-warn'>⚠️ <strong>All {role_plural} submitted</strong>, but automatic delivery reported: "
+            f"<em>{dispatch_info['details']}</em>. Check Team Controls to verify the email and click Send Now.</div>",
+            unsafe_allow_html=True,
+        )
+    elif pending_members:
+        st.markdown(
+            f"<div class='status-banner banner-wait'>⏳ Waiting on <strong>{len(pending_members)}</strong> more "
+            f"{role_singular if len(pending_members) == 1 else role_plural} ({', '.join(pending_members)}). "
+            f"The snapshot will automatically email <strong>{recipient_label}</strong> (and nobody else) once the final entry is saved.</div>",
+            unsafe_allow_html=True,
+        )
+
+controls_tab_label = (
+    "⚙️ Associate Manager Controls"
+    if is_rm_board
+    else f"⚙️ {current_team['owner_rm']}'s Team Controls"
+)
 
 tab_submit, tab_board, tab_admin = st.tabs(
     [
         "✍️ Submit My Update",
-        "📊 Team Board & CEO Snapshot",
-        "⚙️ Manager Controls",
+        "📊 Team Board & Snapshot",
+        controls_tab_label,
     ]
 )
 
 # TAB 1: SUBMIT DAILY UPDATE
 with tab_submit:
     if not active_roster:
-        st.warning("No active RMs in the roster. Enable team members in the Manager Controls tab.")
+        st.info(
+            f"No active {role_plural} are in this team yet. "
+            f"Open **{controls_tab_label}** to add {role_plural} to this roster."
+        )
     else:
-        qp_rm = st.query_params.get("rm", "")
-        default_idx = active_roster.index(qp_rm) if qp_rm in active_roster else 0
+        qp_member = st.query_params.get("member") or (
+            st.query_params.get("rm", "") if is_rm_board else ""
+        )
+        default_idx = active_roster.index(qp_member) if qp_member in active_roster else 0
 
         top_c1, top_c2 = st.columns([1.4, 2.2])
         with top_c1:
-            selected_rm = st.selectbox(
-                "Select Your Name",
+            selected_member = st.selectbox(
+                f"Select Your Name ({role_singular})",
                 options=active_roster,
                 index=default_idx,
-                key="selected_rm_box",
+                key=f"sel_member_{current_team_id}",
             )
-            if st.query_params.get("rm") != selected_rm:
-                st.query_params["rm"] = selected_rm
+            if is_rm_board:
+                st.query_params["rm"] = selected_member
+            else:
+                st.query_params["member"] = selected_member
 
-        existing_entry = updates_today.get(selected_rm)
-        state_prefix = f"{selected_date.isoformat()}_{selected_rm}"
+        existing_entry = updates_today.get(selected_member)
+        state_prefix = f"{current_team_id}_{selected_date.isoformat()}_{selected_member}"
 
         if st.session_state.get("_loaded_key") != state_prefix:
             st.session_state["_loaded_key"] = state_prefix
@@ -248,18 +328,23 @@ with tab_submit:
             st.session_state["f_contributions"] = existing_entry["contributions"] if existing_entry else ""
             st.session_state["f_next_plan"] = existing_entry["next_plan"] if existing_entry else ""
 
-        prev_date_str, prev_plan_text = db.get_previous_plan(selected_rm, selected_date)
+        prev_date_str, prev_plan_text = db.get_previous_plan(
+            current_team_id, selected_member, selected_date
+        )
 
         with top_c2:
             app_base = get_secret("APP_URL", "").rstrip("/")
-            shortcut_hint = (
-                f"{app_base}/?rm={quote(selected_rm)}"
-                if app_base
-                else f"?rm={quote(selected_rm)} (bookmark this page in Chrome!)"
-            )
-            st.caption(f"🔖 **Personal Chrome Shortcut:** `{shortcut_hint}`")
+            if is_rm_board:
+                qs = f"?team={RM_TEAM_ID}&rm={quote(selected_member)}"
+            else:
+                qs = f"?team={current_team_id}&member={quote(selected_member)}&lock=1"
+            shortcut_url = f"{app_base}/{qs}" if app_base else qs
+            st.caption(f"🔖 **Personal Chrome Shortcut:** `{shortcut_url}`")
+
             if existing_entry:
-                st.success(f"Last saved at **{existing_entry['updated_at']}** — you can edit and re-save anytime.")
+                st.success(
+                    f"Last saved at **{existing_entry['updated_at']}** — you can edit and re-save anytime."
+                )
             elif prev_plan_text:
                 if st.button(
                     f"✨ Auto-fill Today's Priorities from {prev_date_str}'s 'Plan for Next Day'",
@@ -269,14 +354,14 @@ with tab_submit:
                     st.rerun()
 
         is_leave = st.toggle(
-            "🏖️ I am on Leave today (counts as completed so automatic team dispatch isn't blocked)",
+            f"🏖️ I am on Leave today (counts as completed so {recipient_label}'s automatic report isn't blocked)",
             key="f_leave",
         )
 
         with st.form("daily_update_form", clear_on_submit=False):
             if is_leave:
                 st.info(
-                    f"**{selected_rm}** will be marked as **ON LEAVE** for {selected_date.strftime('%d %b %Y')}. "
+                    f"**{selected_member}** will be marked as **ON LEAVE** for {selected_date.strftime('%d %b %Y')}. "
                     "Click Save below to confirm."
                 )
             col_left, col_right = st.columns(2)
@@ -285,14 +370,14 @@ with tab_submit:
                     "1. Key Priorities Addressed for the Day *",
                     height=135,
                     disabled=is_leave,
-                    placeholder="Enter one point per line, e.g.:\nVisited Nirmala CBSE School\nWeekly collections call\nCognoQuest Educator Training",
+                    placeholder="Enter one point per line...",
                     key="f_priorities",
                 )
                 sessions_val = st.text_area(
                     "2. Classroom Sessions Conducted (optional)",
                     height=95,
                     disabled=is_leave,
-                    placeholder="e.g.:\n4 classes as per schedule\nGrade 6 & 7 robotics session",
+                    placeholder="e.g.:\n5 sessions conducted (Grades 6, 7, 8)",
                     key="f_sessions",
                 )
             with col_right:
@@ -300,14 +385,14 @@ with tab_submit:
                     "3. Other Contributions of the Day",
                     height=135,
                     disabled=is_leave,
-                    placeholder="Enter one point per line, e.g.:\nInvoice follow up\nCRM Tracker update\nMid-week video approval",
+                    placeholder="Enter one point per line...",
                     key="f_contributions",
                 )
                 next_plan_val = st.text_area(
                     "4. Plan for the Next Day *",
                     height=95,
                     disabled=is_leave,
-                    placeholder="Enter one point per line, e.g.:\nVisit Accord Chigurawada\nCognoQuest follow up",
+                    placeholder="Enter one point per line...",
                     key="f_next_plan",
                 )
 
@@ -324,8 +409,9 @@ with tab_submit:
                 st.error("Please enter your **Plan for the Next Day** (or toggle On Leave).")
             else:
                 should_dispatch, done_cnt, total_cnt = db.save_update_and_check_trigger(
+                    team_id=current_team_id,
                     target_date=selected_date,
-                    rm_name=selected_rm,
+                    member_name=selected_member,
                     is_leave=is_leave,
                     priorities=priorities_val,
                     sessions=sessions_val,
@@ -334,41 +420,44 @@ with tab_submit:
                 )
 
                 if should_dispatch:
-                    fresh_updates = db.get_updates_for_date(selected_date)
-                    with st.spinner("All RMs completed! Generating CEO snapshot & sending to Associate Manager..."):
+                    fresh_updates = db.get_updates_for_date(current_team_id, selected_date)
+                    with st.spinner(f"All {role_plural} completed! Generating snapshot & sending strictly to {recipient_label}..."):
                         ok, detail_msg = dispatch_notifications(
                             config=get_notification_config(),
+                            team_meta=current_team,
                             report_date=selected_date,
                             team_names=active_roster,
-                            updates_by_rm=fresh_updates,
-                            triggered_by=selected_rm,
+                            updates_by_member=fresh_updates,
+                            triggered_by=selected_member,
                         )
                         db.finalize_dispatch_log(
+                            team_id=current_team_id,
                             target_date=selected_date,
                             status="SENT" if ok else "FAILED",
-                            triggered_by=selected_rm,
+                            triggered_by=selected_member,
                             details=detail_msg,
                         )
                     if ok:
                         st.balloons()
-                        st.toast("🎉 Final update received! Report sent to Associate Manager.")
+                        st.toast(f"🎉 Final update received! Snapshot sent to {recipient_label}.")
                 else:
-                    st.toast(f"✅ Saved update for {selected_rm} ({done_cnt}/{total_cnt} completed).")
+                    st.toast(f"✅ Saved update for {selected_member} ({done_cnt}/{total_cnt} completed).")
                 st.rerun()
 
-# TAB 2: TEAM BOARD & CEO SNAPSHOT
+# TAB 2: TEAM BOARD & SNAPSHOT DOWNLOAD
 with tab_board:
-    st.subheader(f"📊 Consolidated Team Matrix — {selected_date.strftime('%d %b %Y')}")
+    st.subheader(f"📊 {current_team['team_name']} Matrix — {selected_date.strftime('%d %b %Y')}")
 
-    png_bytes = generate_ceo_snapshot_png(selected_date, active_roster, updates_today)
+    png_bytes = generate_snapshot_png(selected_date, active_roster, updates_today, current_team)
     xlsx_bytes = generate_excel_bytes(selected_date, active_roster, updates_today)
+    file_slug = current_team_id.upper()
 
     dl_col1, dl_col2, dl_col3 = st.columns([1.4, 1.4, 2.2])
     with dl_col1:
         st.download_button(
-            "📸 Download CEO Snapshot (.png)",
+            "📸 Download Snapshot (.png)",
             data=png_bytes,
-            file_name=f"RM_Daily_Update_{selected_date.isoformat()}.png",
+            file_name=f"{file_slug}_{selected_date.isoformat()}.png",
             mime="image/png",
             type="primary",
             use_container_width=True,
@@ -377,106 +466,242 @@ with tab_board:
         st.download_button(
             "📥 Download Excel Sheet (.xlsx)",
             data=xlsx_bytes,
-            file_name=f"RM_Daily_Update_{selected_date.isoformat()}.xlsx",
+            file_name=f"{file_slug}_{selected_date.isoformat()}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
         )
     with dl_col3:
         st.caption(
-            "💡 This PNG snapshot is automatically attached to the Associate Manager's email "
-            "as soon as the last active RM submits."
+            f"🔒 **Privacy & Routing:** Automatic snapshots for this board go **only to {recipient_label}** "
+            f"{'(Associate Manager)' if is_rm_board else '(isolated from Associate Manager and other RMs)'}."
         )
 
     st.markdown(build_matrix_html(active_roster, updates_today), unsafe_allow_html=True)
 
-    with st.expander("🖼️ Preview Generated CEO Snapshot Image (WhatsApp / Email Ready)", expanded=False):
-        st.image(png_bytes, use_container_width=True)
+    if active_roster:
+        with st.expander("🖼️ Preview Generated PNG Snapshot Image", expanded=False):
+            st.image(png_bytes, use_container_width=True)
 
-# TAB 3: MANAGER CONTROLS & ROSTER
+# TAB 3: SCOPED CONTROLS
 with tab_admin:
-    st.subheader("⚙️ Associate Manager Controls")
-    expected_pin = get_secret("MANAGER_PIN", "1234")
-    entered_pin = st.text_input(
-        "Enter Manager PIN to unlock controls",
-        type="password",
-        placeholder="Default local PIN: 1234 (set MANAGER_PIN in Streamlit Secrets)",
-    )
+    master_pin = get_secret("MANAGER_PIN", "1234")
+    team_pin = current_team["team_pin"].strip()
+    needs_first_setup = (not is_rm_board) and (not team_pin)
 
-    if entered_pin != expected_pin:
-        st.info("Enter the Manager PIN above to manage the active RM roster, mark leave for absent members, or manually resend reports.")
-    else:
-        m_col1, m_col2 = st.columns(2)
-
-        with m_col1:
-            st.markdown("#### 🚀 Manual Report Dispatch")
-            st.write(
-                "Need to send or resend today's snapshot immediately without waiting for remaining entries?"
+    if needs_first_setup:
+        st.subheader(f"🚀 First-Time Setup for {current_team['owner_rm']}'s Educator Portal")
+        st.info(
+            f"Welcome **{current_team['owner_rm']}**! Set your email address and create a personal 4-digit RM PIN below. "
+            f"Once saved, your Educators' daily snapshot emails **only you**, and your PIN protects your Educator roster."
+        )
+        with st.form(f"first_setup_{current_team_id}"):
+            init_email = st.text_input(
+                f"{current_team['owner_rm']}'s Email Address (Recipient for Educator Snapshots) *",
+                placeholder="e.g., devi@cognospace.in",
             )
-            if st.button("📨 Send / Resend Snapshot to Associate Manager Now", type="primary", use_container_width=True):
-                with st.spinner("Sending report & PNG snapshot..."):
-                    ok, msg_detail = dispatch_notifications(
-                        config=get_notification_config(),
-                        report_date=selected_date,
-                        team_names=active_roster,
-                        updates_by_rm=updates_today,
-                        triggered_by="Associate Manager (Manual Trigger)",
-                    )
-                    db.finalize_dispatch_log(
-                        target_date=selected_date,
-                        status="SENT" if ok else "FAILED",
-                        triggered_by="Manager Override",
-                        details=msg_detail,
-                    )
-                if ok:
-                    st.success(f"Report dispatched! ({msg_detail})")
-                else:
-                    st.warning(msg_detail)
-
-            st.divider()
-            st.markdown("#### 🏖️ Quick-Mark Leave on Behalf of an RM")
-            if pending_rms:
-                leave_target = st.selectbox("Pending RM", options=pending_rms)
-                if st.button(f"Mark {leave_target} as On Leave for {selected_date.strftime('%d %b')}", use_container_width=True):
-                    should_send, _, _ = db.save_update_and_check_trigger(
-                        target_date=selected_date,
-                        rm_name=leave_target,
-                        is_leave=True,
-                        priorities="",
-                        sessions="",
-                        contributions="",
-                        next_plan="",
-                    )
-                    if should_send:
-                        fresh = db.get_updates_for_date(selected_date)
-                        ok, detail = dispatch_notifications(
-                            get_notification_config(), selected_date, active_roster, fresh, f"{leave_target} (Leave marked by Manager)"
-                        )
-                        db.finalize_dispatch_log(selected_date, "SENT" if ok else "FAILED", leave_target, detail)
-                    st.rerun()
+            init_webhook = st.text_input(
+                "Optional: Personal Google Chat Webhook URL (leave blank for Email only)",
+                placeholder="https://chat.googleapis.com/...",
+            )
+            init_pin = st.text_input(
+                f"Create a 4-Digit PIN for {current_team['owner_rm']} *",
+                type="password",
+                placeholder="e.g., 4512",
+            )
+            save_init = st.form_submit_button("✅ Activate My Educator Workspace", type="primary")
+        if save_init:
+            if not init_email.strip() or "@" not in init_email:
+                st.error("Please enter a valid email address so your Educators' snapshot can reach you.")
+            elif len(init_pin.strip()) < 4:
+                st.error("Please choose a PIN of at least 4 characters.")
             else:
-                st.success("All active RMs are already accounted for on this date.")
+                db.update_team_settings(current_team_id, init_email, init_webhook, init_pin)
+                st.success("Educator workspace activated! Unlock below with your new PIN to add your Educators.")
+                st.rerun()
+    else:
+        st.subheader(controls_tab_label)
+        pin_prompt = (
+            "Enter Associate Manager PIN"
+            if is_rm_board
+            else f"Enter {current_team['owner_rm']}'s PIN (or Associate Manager Master PIN)"
+        )
+        entered_pin = st.text_input(pin_prompt, type="password", key=f"pin_{current_team_id}")
 
-        with m_col2:
-            st.markdown("#### 👥 Active Team Roster")
-            st.caption("Only **Active** RMs are required before automatic end-of-day dispatch triggers.")
-            all_members = db.get_team_roster(active_only=False)
-            for member in all_members:
-                rm_n = member["rm_name"]
-                curr_active = member["is_active"]
-                new_active = st.checkbox(
-                    f"{rm_n}",
-                    value=curr_active,
-                    key=f"roster_chk_{rm_n}",
+        unlocked = (entered_pin == master_pin) if is_rm_board else (
+            entered_pin in (team_pin, master_pin) and bool(entered_pin)
+        )
+
+        if not unlocked:
+            st.info(f"Enter the PIN above to manage the {role_singular} roster, mark leave, or update delivery settings.")
+        else:
+            if not is_rm_board:
+                app_base = get_secret("APP_URL", "").rstrip("/")
+                locked_share_url = (
+                    f"{app_base}/?team={current_team_id}&lock=1"
+                    if app_base
+                    else f"?team={current_team_id}&lock=1"
                 )
-                if new_active != curr_active:
-                    db.set_member_active(rm_n, new_active)
-                    st.rerun()
+                st.success(
+                    f"🔗 **Educator Group Share Link (Locked to {current_team['owner_rm']}'s Team Only):**\n\n"
+                    f"`{locked_share_url}`\n\n"
+                    f"Share this link with your Educators—it locks the page to **{current_team['owner_rm']}'s Educators** "
+                    f"so they cannot switch to the RM portal or other RMs' teams."
+                )
 
-            st.divider()
-            new_rm_name = st.text_input("Add New Team Member", placeholder="e.g., Aman")
-            if st.button("➕ Add to Roster", use_container_width=True):
-                if db.add_team_member(new_rm_name):
-                    st.success(f"Added {new_rm_name.strip()} to active roster!")
-                    st.rerun()
+            m_col1, m_col2 = st.columns(2)
+
+            with m_col1:
+                st.markdown("#### 📨 Delivery Settings & Manual Trigger")
+                if not is_rm_board:
+                    with st.expander(f"✏️ Edit {current_team['owner_rm']}'s Email / Webhook / PIN", expanded=False):
+                        new_email = st.text_input(
+                            "RM Recipient Email",
+                            value=current_team["recipient_email"],
+                            key=f"cfg_mail_{current_team_id}",
+                        )
+                        new_wh = st.text_input(
+                            "Optional Google Chat Webhook",
+                            value=current_team["webhook_url"],
+                            key=f"cfg_wh_{current_team_id}",
+                        )
+                        new_pin = st.text_input(
+                            "Change RM PIN (leave blank to keep current PIN)",
+                            type="password",
+                            key=f"cfg_pin_{current_team_id}",
+                        )
+                        if st.button("💾 Update Delivery Settings", use_container_width=True):
+                            db.update_team_settings(current_team_id, new_email, new_wh, new_pin or None)
+                            st.success("Updated delivery settings!")
+                            st.rerun()
+                    st.caption(
+                        f"**Current Recipient:** `{current_team['recipient_email'] or 'Not set'}` "
+                        f"(Isolated — Associate Manager & other RMs are excluded)"
+                    )
                 else:
-                    st.warning("Please enter a unique, non-empty name.")
+                    mgr_mail = current_team["recipient_email"] or get_secret("MANAGER_EMAIL", "Not configured")
+                    st.caption(f"**Associate Manager Recipient:** `{mgr_mail}`")
+
+                if st.button(
+                    f"🚀 Send / Resend Snapshot to {recipient_label} Now",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    with st.spinner(f"Sending snapshot strictly to {recipient_label}..."):
+                        ok, msg_detail = dispatch_notifications(
+                            config=get_notification_config(),
+                            team_meta=current_team,
+                            report_date=selected_date,
+                            team_names=active_roster,
+                            updates_by_member=updates_today,
+                            triggered_by=f"{recipient_label} (Manual Trigger)",
+                        )
+                        db.finalize_dispatch_log(
+                            team_id=current_team_id,
+                            target_date=selected_date,
+                            status="SENT" if ok else "FAILED",
+                            triggered_by="Manual Override",
+                            details=msg_detail,
+                        )
+                    if ok:
+                        st.success(f"Snapshot dispatched! ({msg_detail})")
+                    else:
+                        st.warning(msg_detail)
+
+                st.divider()
+                st.markdown(f"#### 🏖️ Quick-Mark Leave for a {role_singular}")
+                if pending_members:
+                    leave_target = st.selectbox(f"Pending {role_singular}", options=pending_members)
+                    if st.button(
+                        f"Mark {leave_target} as On Leave for {selected_date.strftime('%d %b')}",
+                        use_container_width=True,
+                    ):
+                        should_send, _, _ = db.save_update_and_check_trigger(
+                            team_id=current_team_id,
+                            target_date=selected_date,
+                            member_name=leave_target,
+                            is_leave=True,
+                            priorities="",
+                            sessions="",
+                            contributions="",
+                            next_plan="",
+                        )
+                        if should_send:
+                            fresh = db.get_updates_for_date(current_team_id, selected_date)
+                            ok, detail = dispatch_notifications(
+                                get_notification_config(),
+                                current_team,
+                                selected_date,
+                                active_roster,
+                                fresh,
+                                f"{leave_target} (Leave marked by {recipient_label})",
+                            )
+                            db.finalize_dispatch_log(
+                                current_team_id, selected_date, "SENT" if ok else "FAILED", leave_target, detail
+                            )
+                        st.rerun()
+                else:
+                    st.success(f"All active {role_plural} are accounted for on this date.")
+
+            with m_col2:
+                st.markdown(f"#### 👥 Active {role_singular} Roster ({current_team['team_name']})")
+                st.caption(
+                    f"Only **Active** {role_plural} in this list must submit before {recipient_label}'s automatic email triggers."
+                )
+                all_members = db.get_team_roster(current_team_id, active_only=False)
+                for member in all_members:
+                    m_name = member["member_name"]
+                    curr_active = member["is_active"]
+                    new_active = st.checkbox(
+                        m_name,
+                        value=curr_active,
+                        key=f"chk_{current_team_id}_{m_name}",
+                    )
+                    if new_active != curr_active:
+                        db.set_member_active(current_team_id, m_name, new_active)
+                        st.rerun()
+
+                st.divider()
+                new_member_name = st.text_input(
+                    f"Add New {role_singular} to {current_team['team_name']}",
+                    placeholder="e.g., Abhiram" if not is_rm_board else "e.g., Aman",
+                    key=f"add_input_{current_team_id}",
+                )
+                if st.button(f"➕ Add {role_singular}", use_container_width=True):
+                    if db.add_team_member(current_team_id, new_member_name):
+                        st.success(f"Added {new_member_name.strip()}!")
+                        st.rerun()
+                    else:
+                        st.warning("Please enter a unique, non-empty name.")
+
+            if is_rm_board:
+                st.divider()
+                with st.expander("🗂️ Admin Directory: Configure RM Emails & PINs for Educator Portals"):
+                    st.caption(
+                        "Each RM can set their own email & PIN in their Educator tab, or you can pre-configure/reset them here."
+                    )
+                    for t in db.list_teams(include_inactive_rm_teams=True):
+                        if t["team_type"] != "EDUCATOR":
+                            continue
+                        c1, c2, c3, c4 = st.columns([1.2, 2.0, 1.2, 1.0])
+                        c1.markdown(f"**{t['owner_rm']}**")
+                        em_val = c2.text_input(
+                            "Email",
+                            value=t["recipient_email"],
+                            key=f"adm_em_{t['team_id']}",
+                            label_visibility="collapsed",
+                            placeholder=f"{t['owner_rm'].lower().split()[0]}@cognospace.in",
+                        )
+                        pin_val = c3.text_input(
+                            "PIN",
+                            value="",
+                            type="password",
+                            key=f"adm_pin_{t['team_id']}",
+                            label_visibility="collapsed",
+                            placeholder="Set/Reset PIN" if t["team_pin"] else "No PIN yet",
+                        )
+                        if c4.button("Save", key=f"adm_btn_{t['team_id']}", use_container_width=True):
+                            db.update_team_settings(
+                                t["team_id"], em_val, t["webhook_url"], pin_val or None
+                            )
+                            st.success(f"Saved settings for {t['owner_rm']}!")
+                            st.rerun()
